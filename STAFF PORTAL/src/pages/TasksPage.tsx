@@ -1,5 +1,13 @@
 import React, { useState } from 'react';
 import { Pill } from '../components/Pill';
+import {
+  computeTaskMetrics,
+  isTaskActive,
+  isTaskCompleted,
+  isTaskCancelled,
+  isTaskDeleted,
+  normalizeTaskStatus
+} from '../utils/taskMetrics';
 
 interface TasksPageProps {
   tasks: {
@@ -22,6 +30,7 @@ interface TasksPageProps {
   }[];
   deptMap: Record<string, string>;
   userDept: string;
+  hotelTimezone?: string;
   onTaskClick: (id: string) => void;
   onDeleteTask?: (task: any) => void;
 }
@@ -43,6 +52,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
   tasks,
   deptMap,
   userDept,
+  hotelTimezone = 'Asia/Kolkata',
   onTaskClick,
   onDeleteTask
 }) => {
@@ -50,25 +60,34 @@ export const TasksPage: React.FC<TasksPageProps> = ({
   const isDisp = ['housekeeping', 'maintenance', 'fnb'].includes(normalizedDept);
   const isManager = normalizedDept === 'manager';
 
-  const [activeTab, setActiveTab] = useState<'active' | 'history'>('active');
+  const [activeTab, setActiveTab] = useState<'active' | 'history' | 'cancelled'>('active');
   const [selectedDept, setSelectedDept] = useState<string>('all');
 
-  const { activeList, historyList, currentList } = React.useMemo(() => {
+  const { activeList, historyList, cancelledList, summary, currentList } = React.useMemo(() => {
     const baseTasks = isDisp
       ? tasks.filter((t) => (t.department || '').toLowerCase() === normalizedDept)
       : tasks;
-    const nonDeleted = baseTasks.filter((t) => !t.isDeleted && t.status !== 'DELETED');
+    const nonDeleted = baseTasks.filter((t) => !isTaskDeleted(t));
     const deptFiltered =
       selectedDept === 'all'
         ? nonDeleted
         : nonDeleted.filter((t) => (t.department || '').toLowerCase() === selectedDept.toLowerCase());
 
-    const active = deptFiltered.filter((t) => t.status !== 'COMPLETED');
-    const history = deptFiltered.filter((t) => t.status === 'COMPLETED');
-    const current = activeTab === 'active' ? active : history;
+    const active = deptFiltered.filter((t) => isTaskActive(t));
+    const history = deptFiltered.filter((t) => isTaskCompleted(t));
+    const cancelled = deptFiltered.filter((t) => isTaskCancelled(t));
+    const metrics = computeTaskMetrics(deptFiltered, hotelTimezone);
+    const current =
+      activeTab === 'active' ? active : activeTab === 'history' ? history : cancelled;
 
-    return { activeList: active, historyList: history, currentList: current };
-  }, [tasks, isDisp, normalizedDept, selectedDept, activeTab]);
+    return {
+      activeList: active,
+      historyList: history,
+      cancelledList: cancelled,
+      summary: metrics,
+      currentList: current
+    };
+  }, [tasks, isDisp, normalizedDept, selectedDept, activeTab, hotelTimezone]);
 
   const getDuration = (t: typeof tasks[0]) => {
     if (!t.completedAt) return '—';
@@ -83,12 +102,18 @@ export const TasksPage: React.FC<TasksPageProps> = ({
       <div className="row bt" style={{ marginBottom: '16px' }}>
         <div>
           <h1 className="serif" style={{ margin: 0 }}>
-            {activeTab === 'active' ? 'Active Task Operations' : 'Completed Task History'}
+            {activeTab === 'active'
+              ? 'Active Task Operations'
+              : activeTab === 'history'
+              ? 'Completed Task History'
+              : 'Cancelled Tasks'}
           </h1>
           <div className="mu" style={{ fontSize: '13px', marginTop: '4px' }}>
             {activeTab === 'active'
-              ? 'Real-time task queue, dispatched assignments, and active work orders'
-              : 'Permanent audit history of completed housekeeping and maintenance tasks'}
+              ? `Real-time queue · ${summary.pending} pending · ${summary.escalated} escalated · ${summary.inProgress} in progress`
+              : activeTab === 'history'
+              ? `${summary.completedToday} completed today · ${summary.totalCompleted} total completed`
+              : 'Cancelled tasks excluded from active dispatch metrics'}
           </div>
         </div>
 
@@ -105,6 +130,12 @@ export const TasksPage: React.FC<TasksPageProps> = ({
             onClick={() => setActiveTab('history')}
           >
             TASK HISTORY ({historyList.length})
+          </button>
+          <button
+            className={`btn sm ${activeTab === 'cancelled' ? '' : 'gh'}`}
+            onClick={() => setActiveTab('cancelled')}
+          >
+            CANCELLED ({cancelledList.length})
           </button>
         </div>
       </div>
@@ -173,12 +204,16 @@ export const TasksPage: React.FC<TasksPageProps> = ({
                     <td>
                       <Pill
                         label={
-                          t.status === 'ACCEPTED'
+                          normalizeTaskStatus(t.status) === 'ACCEPTED'
                             ? 'ACCEPTED'
-                            : t.status === 'IN PROGRESS' || t.status === 'IN_PROGRESS'
+                            : normalizeTaskStatus(t.status) === 'IN_PROGRESS'
                             ? 'IN PROGRESS'
-                            : t.status === 'COMPLETED'
+                            : normalizeTaskStatus(t.status) === 'COMPLETED'
                             ? 'COMPLETED'
+                            : normalizeTaskStatus(t.status) === 'CANCELLED'
+                            ? 'CANCELLED'
+                            : normalizeTaskStatus(t.status) === 'ESCALATED'
+                            ? 'ESCALATED'
                             : 'PENDING'
                         }
                       />

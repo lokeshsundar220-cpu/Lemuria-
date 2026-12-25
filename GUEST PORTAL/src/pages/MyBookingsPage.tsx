@@ -1,38 +1,35 @@
 import React, { useState } from 'react';
-
-interface Reservation {
-  id: string;
-  hotel: string;
-  room: string;
-  guest: string;
-  a: string;
-  b: string;
-  guests: number;
-  total: number;
-  status: string;
-}
+import { Reservation } from '../services/api';
 
 interface MyBookingsPageProps {
-  reservation: Reservation | null;
+  reservations: Reservation[];
   onNavigate: (route: string) => void;
 }
 
 const fmt = (d: string) =>
   d ? new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
 
-export const MyBookingsPage: React.FC<MyBookingsPageProps> = ({ reservation, onNavigate }) => {
+export const MyBookingsPage: React.FC<MyBookingsPageProps> = ({ reservations, onNavigate }) => {
   const [activeTab, setActiveTab] = useState<'Upcoming' | 'Active' | 'Past' | 'Cancelled'>('Upcoming');
 
-  const map: Record<string, string[]> = {
-    Upcoming: ['CHECK_IN_PENDING', 'BOOKED'],
-    Active: ['CHECKED_IN'],
-    Past: ['CHECKED_OUT'],
-    Cancelled: ['CANCELLED']
-  };
+  const list = reservations.filter((r) => {
+    const expired = Boolean(r.isExpired);
+    if (activeTab === 'Upcoming') {
+      return ['CHECK_IN_PENDING', 'BOOKED'].includes(r.status) && !expired;
+    }
+    if (activeTab === 'Active') {
+      return r.status === 'CHECKED_IN';
+    }
+    if (activeTab === 'Past') {
+      return r.status === 'CHECKED_OUT' || expired;
+    }
+    return r.status === 'CANCELLED';
+  });
 
-  const list = reservation && map[activeTab].includes(reservation.status) ? [reservation] : [];
-
-  const getStatusBadge = (status: string) => {
+  const getStatusBadge = (status: string, isExpired?: boolean) => {
+    if (isExpired) {
+      return <span className="badge b-grey">Expired</span>;
+    }
     switch (status) {
       case 'CHECK_IN_PENDING':
         return <span className="badge b-amber">Check-in pending</span>;
@@ -68,11 +65,11 @@ export const MyBookingsPage: React.FC<MyBookingsPageProps> = ({ reservation, onN
             <article key={r.id} className="card pad">
               <div className="row" style={{ justifyContent: 'space-between' }}>
                 <b>{r.id}</b>
-                {getStatusBadge(r.status)}
+                {getStatusBadge(r.status, r.isExpired)}
               </div>
               <h3>{r.hotel}</h3>
               <p className="mute small">
-                {r.room} · {r.guests} guest(s)
+                {r.hotelCity ? `${r.hotelCity} · ` : ''}{r.room} · {r.guests} guest(s)
                 <br />
                 {fmt(r.a)} → {fmt(r.b)}
               </p>

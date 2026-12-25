@@ -1,6 +1,16 @@
 const jwt = require('jsonwebtoken');
 const { Staff, Guest, User } = require('../models');
 const { errorResponse } = require('../utils/response');
+const { getJwtSecret } = require('../config/env');
+const { getDBStatus } = require('../config/db');
+
+const DB_ERROR_NAMES = new Set([
+  'MongoNetworkError',
+  'MongoServerSelectionError',
+  'MongooseServerSelectionError',
+  'MongoTimeoutError',
+  'MongoNotConnectedError'
+]);
 
 /**
  * Verify JWT token and attach user / staff / guest to request object
@@ -20,7 +30,11 @@ const authenticate = async (req, res, next) => {
       return errorResponse(res, 401, 'Authentication token required');
     }
 
-    const secret = process.env.JWT_SECRET || 'Lemuria_jwt_secret_key_2026';
+    if (!getDBStatus().connected) {
+      return errorResponse(res, 503, 'Service temporarily unavailable. Please try again shortly.');
+    }
+
+    const secret = getJwtSecret();
     const decoded = jwt.verify(token, secret);
 
     if (decoded.role === 'STAFF') {
@@ -70,7 +84,12 @@ const authenticate = async (req, res, next) => {
     if (error.name === 'TokenExpiredError') {
       return errorResponse(res, 401, 'Authentication token expired');
     }
-    return errorResponse(res, 500, `Authentication failed: ${error.message}`);
+    if (DB_ERROR_NAMES.has(error.name) || !getDBStatus().connected) {
+      console.error(`[Auth DB Error] ${error.name}`);
+      return errorResponse(res, 503, 'Service temporarily unavailable. Please try again shortly.');
+    }
+    console.error(`[Auth Internal Error] ${error.name}`);
+    return errorResponse(res, 500, 'Authentication service encountered an unexpected error.');
   }
 };
 

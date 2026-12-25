@@ -2,11 +2,53 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { Staff, Guest, User, AuditLog } = require('../models');
 const otpService = require('./otpService');
+const { getJwtSecret } = require('../config/env');
+
+const createHttpError = (message, statusCode = 400) => {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+};
+
+const resolveHotelIdentity = (staffDoc) => {
+  const populated =
+    staffDoc.hotelId &&
+    typeof staffDoc.hotelId === 'object' &&
+    staffDoc.hotelId._id
+      ? staffDoc.hotelId
+      : null;
+
+  const rawHotelId = populated?._id || staffDoc.hotelId || staffDoc.hotel || null;
+  const hotelCode = populated?.hotelCode || staffDoc.hotelCode || '';
+
+  const hotel = populated
+    ? {
+        _id: populated._id,
+        id: String(populated._id),
+        hotelCode: populated.hotelCode || '',
+        code: populated.code || '',
+        name: populated.name || '',
+        city: populated.city || '',
+        state: populated.state || '',
+        timezone: populated.timezone || 'Asia/Kolkata'
+      }
+    : null;
+
+  return {
+    hotelId: rawHotelId,
+    hotelCode,
+    hotelName: populated?.name || '',
+    hotelCity: populated?.city || '',
+    hotel,
+    hotelAccess: Array.isArray(staffDoc.hotelAccess)
+      ? staffDoc.hotelAccess.map(String)
+      : []
+  };
+};
 
 class AuthService {
   generateToken(payload) {
-    const secret = process.env.JWT_SECRET || 'Lemuria_jwt_secret_key_2026';
-    return jwt.sign(payload, secret, { expiresIn: '7d' });
+    return jwt.sign(payload, getJwtSecret(), { expiresIn: '7d' });
   }
 
   async loginStaff(emailOrCode, password, ipAddress = '', requestedDepartment = '', requestedHotelId = '') {
@@ -98,6 +140,8 @@ class AuthService {
     staff.lastLoginAt = new Date();
     await staff.save();
 
+    const hotelIdentity = resolveHotelIdentity(staff);
+
     await AuditLog.create({
       performedBy: staff._id,
       action: 'STAFF_LOGIN',
@@ -107,7 +151,8 @@ class AuthService {
         staffCode: staff.staffCode,
         department: staff.department,
         requestedDepartment: dept,
-        hotelCode: staff.hotelCode
+        hotelCode: hotelIdentity.hotelCode,
+        hotelId: hotelIdentity.hotelId
       },
       ipAddress: ip
     });
@@ -118,8 +163,8 @@ class AuthService {
       email: staff.email,
       role: 'STAFF',
       department: staff.department,
-      hotelId: staff.hotelId?._id || staff.hotelId,
-      hotelCode: staff.hotelCode
+      hotelId: hotelIdentity.hotelId,
+      hotelCode: hotelIdentity.hotelCode
     });
 
     return {
@@ -144,9 +189,12 @@ class AuthService {
         availability: staff.availability,
         accountStatus: staff.accountStatus || (staff.enabled ? 'ENABLED' : 'DISABLED'),
         enabled: staff.isEnabled(),
-        hotelId: staff.hotelId?._id || staff.hotelId,
-        hotelCode: staff.hotelCode,
-        hotel: staff.hotelId
+        hotelId: hotelIdentity.hotelId,
+        hotelCode: hotelIdentity.hotelCode,
+        hotelName: hotelIdentity.hotelName,
+        hotelCity: hotelIdentity.hotelCity,
+        hotel: hotelIdentity.hotel,
+        hotelAccess: hotelIdentity.hotelAccess
       }
     };
   }
@@ -257,12 +305,12 @@ class AuthService {
     const guest = await Guest.findOne({ email: cleanEmail });
 
     if (!guest) {
-      throw new Error('Invalid guest credentials');
+      throw createHttpError('Invalid guest credentials', 401);
     }
 
     const isMatch = await guest.comparePassword(pass);
     if (!isMatch) {
-      throw new Error('Invalid guest credentials');
+      throw createHttpError('Invalid guest credentials', 401);
     }
 
     guest.lastLoginAt = new Date();
@@ -308,13 +356,17 @@ class AuthService {
 
     const existing = await Guest.findOne({ email: cleanEmail });
     if (existing) {
-      throw new Error('A guest with this email address already exists');
+      throw createHttpError('A guest with this email address already exists', 409);
+    }
+
+    if (!password || String(password).length < 8) {
+      throw createHttpError('Password must be at least 8 characters long', 400);
     }
 
     const count = await Guest.countDocuments();
     const guestCode = `GST-${String(count + 1001).padStart(5, '0')}`;
 
-    const passwordHash = await bcrypt.hash(password || 'LemuriaGuest2026!', 10);
+    const passwordHash = await bcrypt.hash(password, 10);
 
     const guest = await Guest.create({
       guestCode,

@@ -34,9 +34,36 @@ const getHotelStaff = async (req, res, next) => {
 const getMyProfile = async (req, res, next) => {
   try {
     await attendanceService.autoCloseExpiredAttendanceSessions();
-    const staff = await Staff.findById(req.staff._id).populate('currentTaskId').populate('hotelId');
+    const staff = await Staff.findById(req.staff._id)
+      .select('-passwordHash')
+      .populate('currentTaskId')
+      .populate('hotelId', 'hotelCode code name city state timezone isActive');
     if (!staff) return errorResponse(res, 404, 'Staff profile not found');
-    return successResponse(res, 200, 'Staff profile retrieved', staff);
+
+    const obj = staff.toObject ? staff.toObject() : { ...staff };
+    const populatedHotel =
+      obj.hotelId && typeof obj.hotelId === 'object' && obj.hotelId._id ? obj.hotelId : null;
+
+    return successResponse(res, 200, 'Staff profile retrieved', {
+      ...obj,
+      hotelId: populatedHotel?._id || obj.hotelId || obj.hotel || null,
+      hotelCode: populatedHotel?.hotelCode || obj.hotelCode || '',
+      hotelName: populatedHotel?.name || '',
+      hotelCity: populatedHotel?.city || '',
+      hotel: populatedHotel
+        ? {
+            _id: populatedHotel._id,
+            id: String(populatedHotel._id),
+            hotelCode: populatedHotel.hotelCode || '',
+            code: populatedHotel.code || '',
+            name: populatedHotel.name || '',
+            city: populatedHotel.city || '',
+            state: populatedHotel.state || '',
+            timezone: populatedHotel.timezone || 'Asia/Kolkata'
+          }
+        : null,
+      hotelAccess: Array.isArray(obj.hotelAccess) ? obj.hotelAccess.map(String) : []
+    });
   } catch (error) {
     return next(error);
   }

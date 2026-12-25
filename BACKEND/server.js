@@ -3,7 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
-const { connectDB, disconnectDB, getDBStatus } = require('./src/config/db');
+const { connectDB, connectDBWithRetry, cancelDBRetry, disconnectDB, getDBStatus } = require('./src/config/db');
 const apiRoutes = require('./src/routes');
 const errorHandler = require('./src/middleware/errorHandler');
 
@@ -54,7 +54,9 @@ app.use(
       if (isAllowedOrigin(origin)) {
         return callback(null, origin || true);
       }
-      return callback(new Error(`Origin ${origin} is not allowed by Lemuria CORS policy.`));
+      const corsErr = new Error('Origin is not allowed by Lemuria CORS policy.');
+      corsErr.statusCode = 403;
+      return callback(corsErr);
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -103,42 +105,63 @@ let server = null;
 const attendanceService = require('./src/services/attendanceService');
 const taskService = require('./src/services/taskService');
 
+let schedulersInitialized = false;
+let isShuttingDown = false;
+
+const initSchedulersOnce = () => {
+  if (schedulersInitialized) return;
+  schedulersInitialized = true;
+  // Start 11:59 PM attendance auto-closure scheduler & catch-up
+  attendanceService.initAttendanceScheduler();
+  // Start background task offer expiry & auto-redispatch scheduler
+  taskService.initOfferExpiryScheduler();
+};
+
 // Server startup & Database initialization
 const startServer = async () => {
-  try {
-    await connectDB();
-
-    // Start 11:59 PM attendance auto-closure scheduler & catch-up
-    attendanceService.initAttendanceScheduler();
-
-    // Start background task offer expiry & auto-redispatch scheduler
-    taskService.initOfferExpiryScheduler();
-
-    if (process.env.NODE_ENV !== 'test') {
-      server = app.listen(PORT, () => {
-        console.log(`\n==================================================`);
-        console.log(`  LEMURIA BACKEND SERVER STARTED`);
-        console.log(`  Port: ${PORT}`);
-        console.log(`  Health Check: http://localhost:${PORT}/api/health`);
-        console.log(`  MongoDB: ${getDBStatus().state} (${getDBStatus().name})`);
-        console.log(`==================================================\n`);
-      });
-    }
-  } catch (error) {
-    console.error(`[Server Startup Failed] ${error.message}`);
-    if (process.env.NODE_ENV !== 'test') {
-      process.exit(1);
-    }
+  if (process.env.NODE_ENV === 'production' && (!process.env.JWT_SECRET || !process.env.JWT_SECRET.trim())) {
+    console.error('[Server Startup Failed] JWT_SECRET is required in production.');
+    process.exit(1);
   }
+
+  if (process.env.NODE_ENV === 'test') {
+    await connectDB();
+    initSchedulersOnce();
+    return;
+  }
+
+  // Bind HTTP server independently of MongoDB so /api/health/live and /api/health always respond
+  server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`\n==================================================`);
+    console.log(`  LEMURIA BACKEND SERVER STARTED`);
+    console.log(`  Host: 0.0.0.0  Port: ${PORT}`);
+    console.log(`  Liveness:  http://localhost:${PORT}/api/health/live`);
+    console.log(`  Readiness: http://localhost:${PORT}/api/health`);
+    console.log(`  MongoDB: ${getDBStatus().state} (${getDBStatus().name})`);
+    console.log(`==================================================\n`);
+  });
+
+  // Connect MongoDB asynchronously with exponential backoff; start schedulers once ready
+  connectDBWithRetry({
+    onConnected: initSchedulersOnce,
+    initialDelayMs: 2000,
+    maxDelayMs: 30000
+  });
 };
 
 const handleShutdown = async () => {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
   console.log('\n[Graceful Shutdown] Closing HTTP server and MongoDB connection...');
+  cancelDBRetry();
   attendanceService.stopAttendanceScheduler();
   taskService.stopOfferExpiryScheduler();
   if (server) {
-    server.close(() => {
-      console.log('[Server] HTTP server closed.');
+    await new Promise((resolve) => {
+      server.close(() => {
+        console.log('[Server] HTTP server closed.');
+        resolve();
+      });
     });
   }
   await disconnectDB();

@@ -1,5 +1,12 @@
 import React from 'react';
 import { Pill } from '../components/Pill';
+import {
+  computeTaskMetrics,
+  isTaskPending,
+  isTaskEscalated,
+  isTaskInProgress,
+  isTaskCompleted
+} from '../utils/taskMetrics';
 
 interface DashboardPageProps {
   staff: {
@@ -9,6 +16,7 @@ interface DashboardPageProps {
     duty: string;
     availability: string;
     enabled: string;
+    hotelTimezone?: string;
     shiftStartTime?: string | number | null;
     dutyStartedAt?: string | number | null;
     lastAttendanceClosedReason?: string;
@@ -136,9 +144,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     return hr < 12 ? 'Good morning' : hr < 18 ? 'Good afternoon' : 'Good evening';
   };
 
-  // Metrics computation
+  // Metrics computation using shared timezone-aware definitions
   const d = (staff.department || '').toLowerCase();
+  const tz = staff.hotelTimezone || 'Asia/Kolkata';
   const deptTasks = tasks.filter((t) => (t.department || '').toLowerCase() === d);
+  const deptMetrics = computeTaskMetrics(deptTasks, tz);
   const onDutyStaff = allStaff.filter(
     (s) =>
       (s.department || '').toLowerCase() === d &&
@@ -150,18 +160,15 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   if (d === 'housekeeping') {
     metrics = [
-      ['Tasks Dispatched', deptTasks.length],
-      [
-        'Pending Tasks',
-        deptTasks.filter((t) => t.status === 'PENDING' || t.status === 'OFFERED' || t.status === 'ACCEPTED').length,
-        '--o'
-      ],
-      ['Active Cleaning', deptTasks.filter((t) => t.status === 'IN PROGRESS' || t.status === 'IN_PROGRESS').length, '--bl'],
-      ['Completed Today', deptTasks.filter((t) => t.status === 'COMPLETED').length, '--g'],
+      ['Tasks Dispatched', deptMetrics.totalDispatched],
+      ['Pending Tasks', deptMetrics.pending + deptMetrics.escalated, '--o'],
+      ['Active Cleaning', deptMetrics.inProgress, '--bl'],
+      ['Completed Today', deptMetrics.completedToday, '--g'],
+      ['Total Completed', deptMetrics.totalCompleted, '--g'],
       ['Staff On Duty', onDutyStaff.length, '--g'],
       [
         'Rooms To Clean',
-        rooms.filter((r) => r.state === 'CHECKOUT' || r.state === 'CLEANING').length,
+        rooms.filter((r) => r.state === 'CHECKOUT' || r.state === 'CLEANING' || r.state === 'CLEANING_REQUIRED').length,
         '--o'
       ],
       [
@@ -173,18 +180,15 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     ];
   } else if (d === 'maintenance') {
     metrics = [
-      ['Total Work Orders', deptTasks.length],
-      [
-        'Pending Repairs',
-        deptTasks.filter((t) => t.status === 'PENDING' || t.status === 'OFFERED' || t.status === 'ACCEPTED').length,
-        '--o'
-      ],
-      ['Active Work', deptTasks.filter((t) => t.status === 'IN PROGRESS' || t.status === 'IN_PROGRESS').length, '--cy'],
-      ['Repairs Completed', deptTasks.filter((t) => t.status === 'COMPLETED').length, '--g'],
+      ['Total Work Orders', deptMetrics.totalDispatched],
+      ['Pending Repairs', deptMetrics.pending + deptMetrics.escalated, '--o'],
+      ['Active Work', deptMetrics.inProgress, '--cy'],
+      ['Completed Today', deptMetrics.completedToday, '--g'],
+      ['Total Completed', deptMetrics.totalCompleted, '--g'],
       ['Technicians On Duty', onDutyStaff.length, '--g'],
       [
         'Emergency Work',
-        deptTasks.filter((t) => t.priority === 'EMERGENCY' && t.status !== 'COMPLETED').length,
+        deptTasks.filter((t) => t.priority === 'EMERGENCY' && !isTaskCompleted(t) && t.status !== 'CANCELLED').length,
         '--r'
       ],
       [
@@ -195,14 +199,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     ];
   } else if (d === 'fnb') {
     metrics = [
-      ['Orders Received', deptTasks.length],
-      [
-        'Pending Orders',
-        deptTasks.filter((t) => t.status === 'PENDING' || t.status === 'OFFERED' || t.status === 'ACCEPTED').length,
-        '--o'
-      ],
-      ['Preparing / Delivery', deptTasks.filter((t) => t.status === 'IN PROGRESS' || t.status === 'IN_PROGRESS').length, '--bl'],
-      ['Fulfilled Orders', deptTasks.filter((t) => t.status === 'COMPLETED').length, '--g'],
+      ['Orders Received', deptMetrics.totalDispatched],
+      ['Pending Orders', deptMetrics.pending + deptMetrics.escalated, '--o'],
+      ['Preparing / Delivery', deptMetrics.inProgress, '--bl'],
+      ['Completed Today', deptMetrics.completedToday, '--g'],
+      ['Total Fulfilled', deptMetrics.totalCompleted, '--g'],
       ['Staff On Duty', onDutyStaff.length, '--g']
     ];
   } else if (d === 'reception') {
@@ -246,8 +247,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     const avgRating = (
       feedbacks.reduce((acc, f) => acc + f.rating, 0) / (feedbacks.length || 1)
     ).toFixed(1);
+    const mgrMetrics = computeTaskMetrics(tasks, tz);
     const unresolvedIssues =
-      tasks.filter((t) => t.status !== 'COMPLETED').length +
+      mgrMetrics.activeQueue +
       emergencies.filter((e) => !e.ack).length;
 
     metrics = [
@@ -402,9 +404,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   const renderBoard = (dept: string, viewerWorker: boolean) => {
     const list = tasks.filter((t) => (t.department || '').toLowerCase() === dept.toLowerCase());
-    const pen = list.filter((t) => t.status === 'PENDING' || t.status === 'OFFERED' || t.status === 'ACCEPTED');
-    const ip = list.filter((t) => t.status === 'IN PROGRESS' || t.status === 'IN_PROGRESS');
-    const dn = list.filter((t) => t.status === 'COMPLETED');
+    const pen = list.filter((t) => isTaskPending(t) || isTaskEscalated(t));
+    const ip = list.filter((t) => isTaskInProgress(t));
+    const dn = list.filter((t) => isTaskCompleted(t));
 
     const isMine = (t: typeof tasks[0]) =>
       !t.assignedStaffId ||

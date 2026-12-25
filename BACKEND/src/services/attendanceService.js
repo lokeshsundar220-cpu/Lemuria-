@@ -383,9 +383,15 @@ class AttendanceService {
 
     if (!this._intervalId) {
       this._intervalId = setInterval(() => {
-        this.autoCloseExpiredAttendanceSessions().catch((err) => {
-          console.warn('[AttendanceScheduler] Periodic check error:', err.message);
-        });
+        if (mongoose.connection.readyState !== 1 || this._isRunningScheduler) return;
+        this._isRunningScheduler = true;
+        this.autoCloseExpiredAttendanceSessions()
+          .catch((err) => {
+            console.warn('[AttendanceScheduler] Periodic check error:', err.message);
+          })
+          .finally(() => {
+            this._isRunningScheduler = false;
+          });
       }, intervalMs);
       if (this._intervalId.unref) {
         this._intervalId.unref();

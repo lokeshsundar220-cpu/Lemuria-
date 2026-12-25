@@ -5,7 +5,17 @@ const { successResponse, errorResponse } = require('../utils/response');
 const createTask = async (req, res, next) => {
   try {
     const staffId = req.staff ? req.staff._id : null;
-    const hotelId = req.body.hotelId || (req.staff ? (req.staff.hotelId?._id || req.staff.hotelId) : null);
+    const staffHotelId = req.staff ? (req.staff.hotelId?._id || req.staff.hotelId) : null;
+    const requestedHotelId = req.body.hotelId || null;
+
+    if (req.staff && requestedHotelId && staffHotelId) {
+      const access = (req.staff.hotelAccess || []).map(String);
+      if (String(requestedHotelId) !== String(staffHotelId) && !access.includes(String(requestedHotelId))) {
+        return errorResponse(res, 403, 'Forbidden: Cannot create tasks for another hotel property');
+      }
+    }
+
+    const hotelId = req.staff ? (requestedHotelId || staffHotelId) : requestedHotelId;
 
     if (!hotelId) {
       return errorResponse(res, 400, 'hotelId is required');

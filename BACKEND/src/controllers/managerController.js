@@ -22,7 +22,10 @@ const addStaff = async (req, res, next) => {
     }
 
     const hotel = await Hotel.findById(staffHotelId);
-    const hotelCode = hotel ? (hotel.hotelCode || 'GRD') : 'GRD';
+    if (!hotel || !hotel.hotelCode) {
+      return errorResponse(res, 400, 'Valid hotel record with hotelCode is required to create staff');
+    }
+    const hotelCode = hotel.hotelCode;
 
     const deptPrefixes = {
       HOUSEKEEPING: 'HK',

@@ -113,7 +113,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onPickDepartment }) =>
           ))}
         </div>
         <div className="lf">
-          <span className="on-dot"></span>Lemuria Grand Hotel Operational Network · Enterprise Access
+          <span className="on-dot"></span>Lemuria Hotel Operations Network · Enterprise Access
         </div>
       </div>
     </div>

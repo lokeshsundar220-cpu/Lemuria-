@@ -19,26 +19,34 @@ class StaffService {
   }
 
   async getStaffList(hotelId, filters = {}) {
-    const query = {};
+    const { getDepartmentVariants } = require('../utils/department');
+    const andConditions = [];
     if (hotelId) {
-      query.$or = [{ hotelId }, { hotel: hotelId }, { hotelAccess: hotelId }];
+      andConditions.push({
+        $or: [{ hotelId }, { hotel: hotelId }, { hotelAccess: hotelId }]
+      });
     }
     if (filters.department) {
-      query.department = { $in: [filters.department, filters.department.toLowerCase(), filters.department.toUpperCase()] };
+      andConditions.push({
+        department: { $in: getDepartmentVariants(filters.department) }
+      });
     }
     if (filters.dutyStatus || filters.duty) {
       const dutyVal = filters.dutyStatus || filters.duty;
-      query.$or = [{ duty: dutyVal }, { dutyStatus: dutyVal }];
+      andConditions.push({
+        $or: [{ duty: dutyVal }, { dutyStatus: dutyVal }]
+      });
     }
     if (filters.availability) {
-      query.availability = filters.availability;
+      andConditions.push({ availability: filters.availability });
     }
     if (filters.accountStatus === 'DISABLED' || filters.enabled === false) {
-      query.enabled = false;
+      andConditions.push({ enabled: false });
     } else if (filters.accountStatus === 'ENABLED' || filters.enabled === true) {
-      query.enabled = true;
+      andConditions.push({ enabled: true });
     }
 
+    const query = andConditions.length > 0 ? { $and: andConditions } : {};
     return await Staff.find(query).populate('hotelId').populate('currentTaskId').sort({ department: 1, name: 1 });
   }
 

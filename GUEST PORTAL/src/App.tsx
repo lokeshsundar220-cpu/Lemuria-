@@ -56,11 +56,15 @@ export const App: React.FC = () => {
   const [isHotelsLoading, setIsHotelsLoading] = useState<boolean>(true);
   const [hotelsError, setHotelsError] = useState<string | null>(null);
   const [rooms, setRooms] = useState<Room[]>([]);
+  const [isRoomsLoading, setIsRoomsLoading] = useState<boolean>(false);
+  const [roomsError, setRoomsError] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(() => getStoredUser());
   const [pendingUser, setPendingUser] = useState<{ name: string; email: string; mobile: string } | null>(null);
+  const [reservations, setReservations] = useState<Reservation[]>([]);
   const [reservation, setReservation] = useState<Reservation | null>(null);
   const [requests, setRequests] = useState<ServiceRequest[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [guestDataError, setGuestDataError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ hotel: FeedbackEntry | null; req: Record<string, FeedbackEntry> }>({
     hotel: null,
     req: {}
@@ -81,74 +85,117 @@ export const App: React.FC = () => {
     }, 2600);
   }, []);
 
-  // Fetch all hotels and rooms from live backend
+  // Independently fetch rooms for loaded hotels so hotel cards never block on room loading
+  const loadRoomsForHotels = useCallback(async (targetHotels: Hotel[]) => {
+    if (targetHotels.length === 0) {
+      setRooms([]);
+      setRoomsError(null);
+      return;
+    }
+    setIsRoomsLoading(true);
+    setRoomsError(null);
+    try {
+      const results = await Promise.allSettled(
+        targetHotels.map((h) => api.rooms.getByHotel(h._id || h.hotelCode || h.id))
+      );
+      const combinedRooms: Room[] = [];
+      let failedCount = 0;
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          combinedRooms.push(...r.value);
+        } else {
+          failedCount += 1;
+        }
+      }
+      setRooms(combinedRooms);
+      if (failedCount === results.length) {
+        setRoomsError('Unable to load room availability. Please retry.');
+      }
+    } catch (err: any) {
+      setRoomsError(err?.message || 'Unable to load room availability. Please retry.');
+    } finally {
+      setIsRoomsLoading(false);
+    }
+  }, []);
+
+  // Fetch all hotels independently from rooms
   const loadHotelData = useCallback(async () => {
     setIsHotelsLoading(true);
     setHotelsError(null);
     try {
       const fetchedHotels = await api.hotels.getAll();
       setHotels(fetchedHotels);
-
-      // Preload rooms for all hotels
-      if (fetchedHotels.length > 0) {
-        const allRoomsPromises = fetchedHotels.map(async (h) => {
-          try {
-            return await api.rooms.getByHotel(h._id || h.hotelCode || h.id);
-          } catch {
-            return [];
-          }
-        });
-        const roomsArrays = await Promise.all(allRoomsPromises);
-        const combinedRooms = roomsArrays.flat();
-        if (combinedRooms.length > 0) {
-          setRooms(combinedRooms);
-        }
-      }
+      setIsHotelsLoading(false);
+      void loadRoomsForHotels(fetchedHotels);
     } catch (err: any) {
       console.error('[Hotel Load Error]', err);
-      setHotelsError(err.message || 'Unable to connect to hotel service. Please check connection and retry.');
-    } finally {
+      setHotelsError(err?.message || 'Unable to connect to hotel service. Please check connection and retry.');
       setIsHotelsLoading(false);
     }
-  }, []);
+  }, [loadRoomsForHotels]);
 
-  // Fetch logged-in guest data (reservations, requests, notifications)
+  // Fetch logged-in guest data (reservations, requests, notifications) independently
   const loadGuestData = useCallback(async (includeProfile = false) => {
     const token = getStoredToken();
     if (!token) return;
 
-    try {
-      const [profileRes, bookings, reqList, noteData] = await Promise.all([
-        includeProfile ? api.auth.getCurrentProfile().catch(() => null) : Promise.resolve(null),
-        api.reservations.getMyBookings().catch(() => []),
-        api.services.getMyRequests().catch(() => []),
-        api.notifications.getMyNotifications().catch(() => ({ notifications: [], unreadCount: 0 }))
-      ]);
+    const results = await Promise.allSettled([
+      includeProfile ? api.auth.getCurrentProfile() : Promise.resolve(null),
+      api.reservations.getMyBookings(),
+      api.services.getMyRequests(),
+      api.notifications.getMyNotifications()
+    ]);
 
-      if (profileRes?.user) {
-        setUser(profileRes.user);
+    const [profileRes, bookingsRes, reqRes, noteRes] = results;
+    const errors: string[] = [];
+
+    if (profileRes.status === 'fulfilled' && profileRes.value?.user) {
+      setUser(profileRes.value.user);
+    } else if (profileRes.status === 'rejected') {
+      const status = (profileRes.reason as any)?.status;
+      if (status === 401) {
+        setUser(null);
+        setReservations([]);
+        setReservation(null);
+        setRequests([]);
+        setNotifications([]);
+        return;
       }
+      errors.push('profile');
+    }
 
-      if (bookings && bookings.length > 0) {
-        // Active or pending reservation takes priority, otherwise most recent
-        const activeStay = bookings.find((b: any) => b.status === 'CHECKED_IN');
-        const pendingStay = bookings.find((b: any) => b.status === 'CHECK_IN_PENDING');
-        const bookedStay = bookings.find((b: any) => b.status === 'BOOKED');
-        const latestBooking = activeStay || pendingStay || bookedStay || bookings[0];
-        setReservation(latestBooking);
-      } else if (bookings) {
+    if (bookingsRes.status === 'fulfilled') {
+      const bookings = bookingsRes.value || [];
+      setReservations(bookings);
+      if (bookings.length > 0) {
+        // Active checked-in stay takes priority, then non-expired pending/booked stays
+        const activeStay = bookings.find((b) => b.status === 'CHECKED_IN');
+        const pendingStay = bookings.find((b) => b.status === 'CHECK_IN_PENDING' && !b.isExpired);
+        const bookedStay = bookings.find((b) => b.status === 'BOOKED' && !b.isExpired);
+        setReservation(activeStay || pendingStay || bookedStay || null);
+      } else {
         setReservation(null);
       }
+    } else {
+      errors.push('bookings');
+    }
 
-      if (reqList) {
-        setRequests(reqList);
-      }
+    if (reqRes.status === 'fulfilled') {
+      setRequests(reqRes.value || []);
+    } else {
+      errors.push('requests');
+    }
 
-      if (noteData?.notifications) {
-        setNotifications(noteData.notifications);
-      }
-    } catch {
-      // User might be unauthorized or network failed
+    if (noteRes.status === 'fulfilled' && noteRes.value?.notifications) {
+      setNotifications(noteRes.value.notifications);
+    } else if (noteRes.status === 'rejected') {
+      errors.push('notifications');
+    }
+
+    if (errors.length > 0) {
+      setGuestDataError(`Some stay details could not be loaded (${errors.join(', ')}).`);
+    } else {
+      setGuestDataError(null);
     }
   }, []);
 
@@ -260,21 +307,29 @@ export const App: React.FC = () => {
     await loadGuestData();
   };
 
-  const handleLogin = async (email: string, password: string) => {
-    const res = await api.auth.login(email, password);
+  const handleLogin = async (email: string, password: string, rememberMe = true) => {
+    const res = await api.auth.login(email, password, rememberMe);
     setUser(res.user);
-    await loadGuestData();
-    const returnUrl = sessionStorage.getItem('ret') || '#/dashboard';
+    setGuestDataError(null);
+    const savedReturn = sessionStorage.getItem('ret') || '';
     sessionStorage.removeItem('ret');
-    window.location.hash = returnUrl;
+    const safeReturn =
+      savedReturn && !savedReturn.startsWith('#/login') && !savedReturn.startsWith('#/register')
+        ? savedReturn
+        : '#/dashboard';
+    window.location.hash = safeReturn;
+    // Load dashboard entities independently after immediate navigation
+    void loadGuestData(false);
   };
 
   const handleLogout = async () => {
     api.auth.logout();
     setUser(null);
+    setReservations([]);
     setReservation(null);
     setRequests([]);
     setNotifications([]);
+    setGuestDataError(null);
     setFeedback({ hotel: null, req: {} });
     navigate('home');
   };
@@ -396,39 +451,23 @@ export const App: React.FC = () => {
 
   const unreadCount = notifications.filter((n) => !n.read).length;
 
-  const currentHotel = hotels.find((h) => 
-    h.id === param1 || 
-    h.hotelCode?.toLowerCase() === param1?.toLowerCase() || 
-    h.code?.toLowerCase() === param1?.toLowerCase() || 
-    h._id === param1
-  ) || hotels[0] || {
-    id: 'grand',
-    hotelCode: 'GRD',
-    code: 'grand',
-    name: 'Lemuria Grand',
-    city: 'Chennai',
-    rating: 5,
-    starRating: 5,
-    from: 9800,
-    startingPrice: 9800,
-    blurb: 'Luxury rooms, premium dining and modern guest services.',
-    am: ['Pool', 'Spa', 'Fine dining', 'Gym'],
-    amenities: ['Pool', 'Spa', 'Fine dining', 'Gym'],
-    dining: 'Rooftop grill, all-day café',
-    fac: 'Business lounge, valet, airport transfer',
-    imageUrl: 'https://images.unsplash.com/photo-1566073771259-6a8506099945?auto=format&fit=crop&w=1200&q=80'
-  };
+  const showDemoControls =
+    import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEMO_CONTROLS === 'true';
 
-  const currentRoom = rooms.find((r) => r.id === param2 || r._id === param2 || r.roomNumber === param2) || rooms[0] || {
-    id: 'g-dlx',
-    hotel: currentHotel.id,
-    type: 'Deluxe Room',
-    bed: 'King bed',
-    guests: 2,
-    price: 9800,
-    units: 3,
-    am: ['Wi-Fi', 'Rain shower', 'City view']
-  };
+  const currentHotel = hotels.find((h) =>
+    h.id === param1 ||
+    h.hotelCode?.toLowerCase() === param1?.toLowerCase() ||
+    h.code?.toLowerCase() === param1?.toLowerCase() ||
+    h._id === param1
+  ) || null;
+
+  const currentRoom = currentHotel
+    ? rooms.find(
+        (r) =>
+          (r.id === param2 || r._id === param2 || r.roomNumber === param2) &&
+          (r.hotel === param1 || r.hotelId === currentHotel._id || r.hotel === currentHotel.id)
+      ) || null
+    : null;
 
   return (
     <>
@@ -464,23 +503,68 @@ export const App: React.FC = () => {
         )}
 
         {mainRoute === 'hotel' && param1 && (
-          <HotelDetailPage
-            hotel={currentHotel}
-            rooms={rooms.filter((r) => r.hotel === param1 || r.hotelId === currentHotel._id || r.hotel === currentHotel.id)}
-            onNavigate={navigate}
-          />
+          currentHotel ? (
+            <HotelDetailPage
+              hotel={currentHotel}
+              rooms={rooms.filter((r) => r.hotel === param1 || r.hotelId === currentHotel._id || r.hotel === currentHotel.id)}
+              isRoomsLoading={isRoomsLoading}
+              roomsError={roomsError}
+              onRetryRooms={() => void loadRoomsForHotels(hotels)}
+              onNavigate={navigate}
+            />
+          ) : isHotelsLoading ? (
+            <div className="card center">
+              <h3>Loading hotel details…</h3>
+            </div>
+          ) : (
+            <div className="card center">
+              <div className="ic">⚠</div>
+              <h3>{hotelsError ? 'Unable to load hotel' : 'Hotel not found'}</h3>
+              <p className="mute">{hotelsError || 'The requested hotel property could not be found.'}</p>
+              <div className="row" style={{ justifyContent: 'center', marginTop: '12px' }}>
+                {hotelsError && (
+                  <button className="btn gold" onClick={() => void loadHotelData()}>
+                    Retry
+                  </button>
+                )}
+                <button className="btn ghost" onClick={() => navigate('hotels')}>
+                  Back to hotels
+                </button>
+              </div>
+            </div>
+          )
         )}
 
         {mainRoute === 'book' && param1 && param2 && (
-          <BookingPage
-            hotel={currentHotel}
-            room={currentRoom}
-            user={user}
-            onCheckAvailability={handleCheckAvailability}
-            onConfirmBooking={handleConfirmBooking}
-            onNavigate={navigate}
-            onToast={showToast}
-          />
+          currentHotel && currentRoom ? (
+            <BookingPage
+              hotel={currentHotel}
+              room={currentRoom}
+              user={user}
+              onCheckAvailability={handleCheckAvailability}
+              onConfirmBooking={handleConfirmBooking}
+              onNavigate={navigate}
+              onToast={showToast}
+            />
+          ) : isHotelsLoading || isRoomsLoading ? (
+            <div className="card center">
+              <h3>Loading room booking details…</h3>
+            </div>
+          ) : (
+            <div className="card center">
+              <div className="ic">⚠</div>
+              <h3>Room details unavailable</h3>
+              <p className="mute">{hotelsError || roomsError || 'Please select a valid hotel and room to book.'}</p>
+              <div className="row" style={{ justifyContent: 'center', marginTop: '12px' }}>
+                <button className="btn gold" onClick={() => void loadHotelData()}>
+                  Retry
+                </button>
+                <button className="btn ghost" onClick={() => navigate('hotels')}>
+                  Explore hotels
+                </button>
+              </div>
+            </div>
+          )
         )}
 
         {mainRoute === 'confirmed' && (
@@ -518,8 +602,11 @@ export const App: React.FC = () => {
           <DashboardPage
             user={user}
             reservation={reservation}
+            hotels={hotels}
             requests={requests}
             isCheckedIn={isCheckedIn}
+            dataError={guestDataError}
+            onRetryData={() => void loadGuestData(false)}
             onOpenServiceModal={(d, item) => setServiceModalData({ dept: d, item: item || '' })}
             onNavigate={navigate}
             onToast={showToast}
@@ -528,7 +615,7 @@ export const App: React.FC = () => {
 
         {mainRoute === 'my-bookings' && (
           <MyBookingsPage
-            reservation={reservation}
+            reservations={reservations}
             onNavigate={navigate}
           />
         )}
@@ -633,13 +720,15 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Demo controls for simulating reception and staff interactions */}
-      <DevControls
-        onCheckIn={handleDevCheckIn}
-        onAdvanceRequest={handleDevAdvanceRequest}
-        onCheckOut={handleDevCheckOut}
-        onResetStay={handleDevResetStay}
-      />
+      {/* Demo controls restricted to development or explicit opt-in flag */}
+      {showDemoControls && (
+        <DevControls
+          onCheckIn={handleDevCheckIn}
+          onAdvanceRequest={handleDevAdvanceRequest}
+          onCheckOut={handleDevCheckOut}
+          onResetStay={handleDevResetStay}
+        />
+      )}
 
       <Toast message={toastMessage} />
     </>

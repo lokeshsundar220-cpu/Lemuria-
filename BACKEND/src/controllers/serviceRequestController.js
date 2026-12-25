@@ -1,14 +1,17 @@
-const { ServiceRequest, Reservation, Task } = require('../models');
+const { ServiceRequest, Reservation, Task, Room } = require('../models');
 const taskService = require('../services/taskService');
 const { successResponse, errorResponse } = require('../utils/response');
+const { normalizeDepartment, getDepartmentVariants, toCanonicalDepartmentCode } = require('../utils/department');
+
+const DISPATCHABLE_DEPARTMENTS = new Set(['HOUSEKEEPING', 'MAINTENANCE', 'FNB']);
 
 const ensureLinkedTask = async (serviceRequest) => {
   if (serviceRequest.taskId) return serviceRequest.taskId;
-  const dept = (serviceRequest.department || '').toUpperCase();
-  if (!['HOUSEKEEPING', 'MAINTENANCE', 'FNB', 'FOOD_AND_BEVERAGE'].includes(dept)) {
+  const canonicalDept = toCanonicalDepartmentCode(serviceRequest.department);
+  if (!DISPATCHABLE_DEPARTMENTS.has(canonicalDept)) {
     return null;
   }
-  const taskDept = (dept === 'FOOD_AND_BEVERAGE') ? 'FNB' : dept;
+  const taskDept = canonicalDept;
   try {
     const task = await taskService.createTask(
       {
@@ -42,45 +45,81 @@ const ensureLinkedTask = async (serviceRequest) => {
 const createServiceRequest = async (req, res, next) => {
   try {
     const guest = req.guest;
-    if (!guest) {
-      return errorResponse(res, 401, 'Guest authentication required');
+    const staff = req.staff;
+    if (!guest && !staff) {
+      return errorResponse(res, 401, 'Authentication required');
     }
 
-    const activeStay = await Reservation.findOne({
-      guestId: guest._id,
-      status: 'CHECKED_IN'
-    });
-
-    if (!activeStay) {
-      return errorResponse(res, 403, 'Stay services are only accessible during an active CHECKED_IN reservation.');
-    }
-
-    const { department, serviceType, description } = req.body;
+    const { department, serviceType, description, roomNumber } = req.body;
     if (!department || !description) {
       return errorResponse(res, 400, 'Department and description are required');
     }
 
-    const normalizedDept = (department || '').toUpperCase().trim();
+    const normalizedDept = toCanonicalDepartmentCode(department);
+    if (!normalizedDept) {
+      return errorResponse(res, 400, 'A valid department is required');
+    }
 
-    // Prevent rapid duplicate requests within 30 seconds
-    const thirtySecondsAgo = new Date(Date.now() - 30 * 1000);
-    const recentDuplicate = await ServiceRequest.findOne({
-      guestId: guest._id,
-      reservationId: activeStay._id,
-      department: normalizedDept,
-      description: description.trim(),
-      status: { $in: ['OPEN', 'OFFERING', 'OFFERED', 'ACCEPTED', 'ASSIGNED', 'IN_PROGRESS'] },
-      createdAt: { $gte: thirtySecondsAgo }
-    })
-      .populate('roomId', 'roomNumber room floor type')
-      .populate('assignedStaffId', 'name fullName staffCode staffId email department');
+    let hotelId = null;
+    let reservationId = null;
+    let roomId = null;
+    let resolvedRoomNumber = roomNumber ? String(roomNumber).trim() : '';
+    let guestId = guest ? guest._id : null;
 
-    if (recentDuplicate) {
-      const dupObj = recentDuplicate.toObject ? recentDuplicate.toObject() : recentDuplicate;
-      return successResponse(res, 200, 'Service request already submitted', {
-        ...dupObj,
-        id: dupObj.requestCode || dupObj._id
+    if (guest) {
+      const activeStay = await Reservation.findOne({
+        guestId: guest._id,
+        status: 'CHECKED_IN'
       });
+
+      if (!activeStay) {
+        return errorResponse(res, 403, 'Stay services are only accessible during an active CHECKED_IN reservation.');
+      }
+
+      hotelId = activeStay.hotelId;
+      reservationId = activeStay._id;
+      roomId = activeStay.roomId;
+      resolvedRoomNumber = activeStay.roomNumber;
+
+      // Prevent rapid duplicate requests within 30 seconds
+      const thirtySecondsAgo = new Date(Date.now() - 30 * 1000);
+      const recentDuplicate = await ServiceRequest.findOne({
+        guestId: guest._id,
+        reservationId: activeStay._id,
+        department: { $in: getDepartmentVariants(normalizedDept) },
+        description: description.trim(),
+        status: { $in: ['OPEN', 'OFFERING', 'OFFERED', 'ACCEPTED', 'ASSIGNED', 'IN_PROGRESS'] },
+        createdAt: { $gte: thirtySecondsAgo }
+      })
+        .populate('roomId', 'roomNumber room floor type')
+        .populate('assignedStaffId', 'name fullName staffCode staffId email department');
+
+      if (recentDuplicate) {
+        const dupObj = recentDuplicate.toObject ? recentDuplicate.toObject() : recentDuplicate;
+        return successResponse(res, 200, 'Service request already submitted', {
+          ...dupObj,
+          id: dupObj.requestCode || dupObj._id
+        });
+      }
+    } else {
+      hotelId = staff.hotelId?._id || staff.hotelId;
+      if (!hotelId) {
+        return errorResponse(res, 400, 'Staff hotel identity is required');
+      }
+      if (resolvedRoomNumber) {
+        const room = await Room.findOne({
+          $or: [{ hotelId }, { hotel: hotelId }],
+          roomNumber: resolvedRoomNumber
+        });
+        if (room) {
+          roomId = room._id;
+          if (room.currentReservationId) {
+            reservationId = room.currentReservationId;
+            const resv = await Reservation.findById(room.currentReservationId).select('guestId');
+            if (resv?.guestId) guestId = resv.guestId;
+          }
+        }
+      }
     }
 
     let count = await ServiceRequest.countDocuments();
@@ -92,33 +131,32 @@ const createServiceRequest = async (req, res, next) => {
 
     const serviceRequest = await ServiceRequest.create({
       requestCode,
-      guestId: guest._id,
-      hotelId: activeStay.hotelId,
-      reservationId: activeStay._id,
-      roomId: activeStay.roomId,
-      roomNumber: activeStay.roomNumber,
+      guestId,
+      hotelId,
+      reservationId,
+      roomId,
+      roomNumber: resolvedRoomNumber,
       department: normalizedDept,
       serviceType: serviceType || department,
       description: description.trim(),
       status: 'OPEN'
     });
 
-    if (['HOUSEKEEPING', 'MAINTENANCE', 'FNB', 'FOOD_AND_BEVERAGE'].includes(normalizedDept)) {
-      const taskDept = (normalizedDept === 'FOOD_AND_BEVERAGE') ? 'FNB' : normalizedDept;
+    if (DISPATCHABLE_DEPARTMENTS.has(normalizedDept)) {
       const task = await taskService.createTask(
         {
           title: `Guest Service: ${serviceType || department}`,
           description: description.trim(),
-          department: taskDept,
-          priority: 'HIGH',
-          hotelId: activeStay.hotelId,
-          roomId: activeStay.roomId,
-          roomNumber: activeStay.roomNumber,
-          reservationId: activeStay._id,
+          department: normalizedDept,
+          priority: (req.body.priority || 'HIGH').toUpperCase(),
+          hotelId,
+          roomId,
+          roomNumber: resolvedRoomNumber,
+          reservationId,
           serviceRequestId: serviceRequest._id
         },
-        null,
-        guest._id
+        staff ? staff._id : null,
+        guestId
       );
 
       serviceRequest.taskId = task._id;
@@ -235,7 +273,15 @@ const getDepartmentRequests = async (req, res, next) => {
     const { department, status } = req.query;
 
     const query = { hotelId };
-    if (department) query.department = department;
+    const userDept = normalizeDepartment(req.staff?.department);
+    const isManagerOrFrontDesk =
+      userDept === 'manager' || userDept === 'reception' || (req.staff?.role || '').toUpperCase() === 'MANAGER';
+
+    if (!isManagerOrFrontDesk && userDept) {
+      query.department = { $in: getDepartmentVariants(userDept) };
+    } else if (department) {
+      query.department = { $in: getDepartmentVariants(department) };
+    }
     if (status) {
       query.status = status;
     } else if (req.query.activeOnly === 'true') {
