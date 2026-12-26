@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 const { Reservation, Room, RoomType, Hotel, Guest, Task, ServiceRequest, TaskOffer, AuditLog } = require('../models');
 const taskService = require('./taskService');
 const { isDateInPast, isReservationExpired } = require('../utils/reservationLifecycle');
+const { PUBLIC_HOTEL_FIELDS } = require('../config/hotelFields');
 
 class BookingService {
   async checkRoomAvailability(roomId, checkInDate, checkOutDate, excludeReservationId = null) {
@@ -225,7 +226,7 @@ class BookingService {
     }
 
     return await Reservation.findById(reservation._id)
-      .populate('hotelId')
+      .populate('hotelId', PUBLIC_HOTEL_FIELDS)
       .populate('roomId')
       .populate('guestId');
   }
@@ -335,7 +336,7 @@ class BookingService {
   }
 
   async processCheckOut(reservationId, staffId = null) {
-    const reservation = await Reservation.findById(reservationId).populate('roomId').populate('hotelId');
+    const reservation = await Reservation.findById(reservationId).populate('roomId').populate('hotelId', PUBLIC_HOTEL_FIELDS);
     if (!reservation) throw new Error('Reservation not found');
 
     if (reservation.status !== 'CHECKED_IN') {

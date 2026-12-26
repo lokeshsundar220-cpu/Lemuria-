@@ -1,6 +1,7 @@
 const { Staff, Task, AuditLog } = require('../models');
 const taskService = require('./taskService');
 const attendanceService = require('./attendanceService');
+const { PUBLIC_HOTEL_FIELDS } = require('../config/hotelFields');
 
 class StaffService {
   async startDuty(staffId, userId = null) {
@@ -47,7 +48,7 @@ class StaffService {
     }
 
     const query = andConditions.length > 0 ? { $and: andConditions } : {};
-    return await Staff.find(query).populate('hotelId').populate('currentTaskId').sort({ department: 1, name: 1 });
+    return await Staff.find(query).populate('hotelId', PUBLIC_HOTEL_FIELDS).populate('currentTaskId').sort({ department: 1, name: 1 });
   }
 
   async updateAvailability(staffId, availability, taskId = null) {

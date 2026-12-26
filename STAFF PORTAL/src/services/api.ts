@@ -142,6 +142,7 @@ export interface TaskOfferItem {
   _id?: string;
   taskId: string;
   staffId: string;
+  offeredAt?: number;
   expiresAt: number;
   task?: TaskItem;
 }
@@ -282,6 +283,18 @@ async function fetchWithTimeout(
     );
   } finally {
     window.clearTimeout(timer);
+  }
+}
+
+export async function fetchPublicConfig(timeoutMs = 8000): Promise<{ offerTimeoutSeconds: number | null }> {
+  try {
+    const response = await fetchWithTimeout(`${API_BASE_URL}/config/public`, { method: 'GET' }, timeoutMs);
+    if (!response.ok) return { offerTimeoutSeconds: null };
+    const json = await response.json().catch(() => ({}));
+    const sec = Number(json?.data?.offerTimeoutSeconds);
+    return { offerTimeoutSeconds: Number.isFinite(sec) && sec > 0 ? sec : null };
+  } catch {
+    return { offerTimeoutSeconds: null };
   }
 }
 
@@ -750,6 +763,7 @@ export async function fetchMyTasksAndOffers(): Promise<{
     _id: o._id,
     taskId: o.taskId?._id || o.taskId,
     staffId: o.staffId?._id || o.staffId,
+    offeredAt: o.offeredAt ? new Date(o.offeredAt).getTime() : undefined,
     expiresAt: new Date(o.expiresAt).getTime(),
     task: o.taskId && typeof o.taskId === 'object' ? mapTask(o.taskId) : undefined
   }));

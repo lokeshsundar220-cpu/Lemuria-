@@ -1,7 +1,8 @@
 const bookingService = require('../services/bookingService');
-const { Reservation } = require('../models');
+const { Reservation, Hotel } = require('../models');
 const { successResponse, errorResponse } = require('../utils/response');
 const { attachReservationLifecycle } = require('../utils/reservationLifecycle');
+const { PUBLIC_HOTEL_FIELDS } = require('../config/hotelFields');
 
 const staffCanAccessHotel = (staff, targetHotelId) => {
   if (!staff || !targetHotelId) return false;
@@ -126,7 +127,7 @@ const getGuestReservations = async (req, res, next) => {
   try {
     const guestId = req.guest._id;
     const reservations = await Reservation.find({ guestId })
-      .populate('hotelId', 'name code hotelCode city state address timezone wifiSSID wifiPassword')
+      .populate('hotelId', PUBLIC_HOTEL_FIELDS)
       .populate('roomId', 'roomNumber room floor type')
       .sort({ createdAt: -1 })
       .lean();
@@ -137,6 +138,42 @@ const getGuestReservations = async (req, res, next) => {
     }));
 
     return successResponse(res, 200, 'Reservations fetched', formatted);
+  } catch (error) {
+    return next(error);
+  }
+};
+
+const getActiveStayWifi = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    let reservation = null;
+    if (id && id.match(/^[0-9a-fA-F]{24}$/)) {
+      reservation = await Reservation.findById(id).select('guestId hotelId status');
+    }
+    if (!reservation) {
+      reservation = await Reservation.findOne({ reservationCode: id }).select('guestId hotelId status');
+    }
+    if (!reservation) {
+      return errorResponse(res, 404, 'Reservation not found');
+    }
+
+    if (!req.guest || String(reservation.guestId) !== String(req.guest._id)) {
+      return errorResponse(res, 403, 'Forbidden: Cannot access network credentials for another guest reservation');
+    }
+
+    if (reservation.status !== 'CHECKED_IN') {
+      return errorResponse(res, 403, 'Network credentials are only available during an active checked-in stay');
+    }
+
+    const hotel = await Hotel.findById(reservation.hotelId).select('wifiSSID +wifiPassword');
+    if (!hotel || !hotel.wifiSSID || !hotel.wifiPassword) {
+      return errorResponse(res, 404, 'Network credentials are not configured for this property');
+    }
+
+    return successResponse(res, 200, 'Network credentials retrieved', {
+      ssid: hotel.wifiSSID,
+      password: hotel.wifiPassword
+    });
   } catch (error) {
     return next(error);
   }
@@ -161,7 +198,7 @@ const getHotelReservations = async (req, res, next) => {
     const reservations = await Reservation.find(query)
       .populate('guestId', 'fullName name email phone guestCode')
       .populate('roomId', 'roomNumber room floor type')
-      .populate('hotelId', 'name code hotelCode city state timezone')
+      .populate('hotelId', PUBLIC_HOTEL_FIELDS)
       .sort({ checkInDate: 1 })
       .limit(limit)
       .lean();
@@ -187,5 +224,6 @@ module.exports = {
   approveCheckIn,
   processCheckOut,
   getGuestReservations,
+  getActiveStayWifi,
   getHotelReservations
 };

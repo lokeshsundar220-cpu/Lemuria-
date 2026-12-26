@@ -423,12 +423,6 @@ export function normalizeReservation(raw: any): Reservation {
   }
 
   let wifi: { ssid: string; password: string } | null = null;
-  if (raw.status === 'CHECKED_IN' && hotelObj?.wifiSSID && hotelObj?.wifiPassword) {
-    wifi = {
-      ssid: hotelObj.wifiSSID,
-      password: hotelObj.wifiPassword
-    };
-  }
 
   return {
     id: raw.reservationCode || raw._id || raw.id || '',
@@ -720,6 +714,15 @@ export const api = {
       const res = await apiRequest('/reservations/my-bookings');
       const list = Array.isArray(res.data) ? res.data : Array.isArray(res) ? res : [];
       return list.map(normalizeReservation);
+    },
+
+    async getWifiCredentials(reservationId: string): Promise<{ ssid: string; password: string }> {
+      const res = await apiRequest(`/reservations/${encodeURIComponent(reservationId)}/wifi`);
+      const data = res.data || (res as any);
+      return {
+        ssid: String(data.ssid || ''),
+        password: String(data.password || '')
+      };
     },
 
     async requestCheckIn(reservationId: string, details?: any): Promise<Reservation> {

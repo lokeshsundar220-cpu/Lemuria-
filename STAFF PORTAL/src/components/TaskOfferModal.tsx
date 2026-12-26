@@ -15,6 +15,7 @@ interface TaskOfferModalProps {
   };
   offer: {
     id: string;
+    offeredAt?: number;
     expiresAt: number;
   };
   busy: boolean;
@@ -53,8 +54,10 @@ export const TaskOfferModal: React.FC<TaskOfferModalProps> = ({
   }, [offer.expiresAt]);
 
   const [totalWindow] = useState(() => {
-    const diff = Math.max(1, Math.ceil((offer.expiresAt - Date.now()) / 1000));
-    return Math.max(diff, 60);
+    if (offer.offeredAt && offer.expiresAt > offer.offeredAt) {
+      return Math.max(1, Math.round((offer.expiresAt - offer.offeredAt) / 1000));
+    }
+    return Math.max(1, Math.ceil((offer.expiresAt - Date.now()) / 1000));
   });
 
   const progressPercent = Math.min(100, Math.max(0, (timeLeft / totalWindow) * 100));

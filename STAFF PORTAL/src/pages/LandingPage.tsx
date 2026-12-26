@@ -1,4 +1,5 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { fetchPublicConfig } from '../services/api';
 
 interface LandingPageProps {
   onPickDepartment: (dept: string) => void;
@@ -14,6 +15,19 @@ const ROLES: [string, string, string, string, string][] = [
 
 export const LandingPage: React.FC<LandingPageProps> = ({ onPickDepartment }) => {
   const statsRef = useRef<HTMLDivElement>(null);
+  const [offerTimeoutSeconds, setOfferTimeoutSeconds] = useState<number | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetchPublicConfig().then((cfg) => {
+      if (active && cfg.offerTimeoutSeconds) {
+        setOfferTimeoutSeconds(cfg.offerTimeoutSeconds);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!statsRef.current) return;
@@ -86,7 +100,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onPickDepartment }) =>
             <span>Workspaces</span>
           </div>
           <div>
-            <b data-c="15">15</b>
+            <b>{offerTimeoutSeconds !== null ? offerTimeoutSeconds : '—'}</b>
             <span>Sec Offer Window</span>
           </div>
           <div>

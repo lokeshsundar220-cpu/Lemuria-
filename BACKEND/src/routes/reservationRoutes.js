@@ -8,6 +8,7 @@ router.use(authenticate);
 // Guest routes
 router.post('/book', authorizeRole('GUEST'), reservationController.createReservation);
 router.get('/my-bookings', authorizeRole('GUEST'), reservationController.getGuestReservations);
+router.get('/:id/wifi', authorizeRole('GUEST'), reservationController.getActiveStayWifi);
 router.post('/:id/request-checkin', authorizeRole('GUEST'), reservationController.requestCheckIn);
 
 // Reception & Manager routes

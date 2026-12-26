@@ -13,6 +13,17 @@ const feedbackRoutes = require('./feedbackRoutes');
 const managerRoutes = require('./managerRoutes');
 const notificationRoutes = require('./notificationRoutes');
 const { getDBStatus } = require('../config/db');
+const { getOfferTimeoutSeconds } = require('../config/env');
+
+// Public non-secret runtime configuration (available even if DB is reconnecting)
+router.get('/config/public', (req, res) => {
+  return res.status(200).json({
+    success: true,
+    data: {
+      offerTimeoutSeconds: getOfferTimeoutSeconds()
+    }
+  });
+});
 
 // Liveness check endpoint (GET /api/health/live)
 router.get('/health/live', (req, res) => {
@@ -20,6 +31,7 @@ router.get('/health/live', (req, res) => {
     status: 'alive',
     service: 'Lemuria Hotel Platform Backend',
     timestamp: new Date().toISOString(),
+    offerTimeoutSeconds: getOfferTimeoutSeconds(),
     uptimeSeconds: Math.floor(process.uptime())
   });
 });
@@ -32,6 +44,7 @@ router.get('/health', (req, res) => {
     status: db.connected ? 'online' : 'degraded',
     service: 'Lemuria Hotel Platform Backend',
     timestamp: new Date().toISOString(),
+    offerTimeoutSeconds: getOfferTimeoutSeconds(),
     database: {
       connected: db.connected,
       state: db.state,

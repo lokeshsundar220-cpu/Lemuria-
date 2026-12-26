@@ -55,7 +55,8 @@ const hotelSchema = new mongoose.Schema(
     },
     wifiPassword: {
       type: String,
-      default: 'Lemuria2026'
+      default: 'Lemuria2026',
+      select: false
     },
     amenities: [
       {

@@ -72,5 +72,24 @@ taskOfferSchema.index({ status: 1, expiresAt: 1 });
 taskOfferSchema.index({ staffId: 1, status: 1, expiresAt: 1 });
 taskOfferSchema.index({ taskId: 1, status: 1 });
 
+// Enforce at most one active OFFERED row per task and per employee across all processes.
+// Run BACKEND/scripts/check_duplicate_offers.js (read-only) before building these indexes on existing data.
+taskOfferSchema.index(
+  { taskId: 1 },
+  {
+    name: 'uniq_active_offer_per_task',
+    unique: true,
+    partialFilterExpression: { status: 'OFFERED' }
+  }
+);
+taskOfferSchema.index(
+  { staffId: 1 },
+  {
+    name: 'uniq_active_offer_per_staff',
+    unique: true,
+    partialFilterExpression: { status: 'OFFERED' }
+  }
+);
+
 module.exports = mongoose.model('TaskOffer', taskOfferSchema, 'taskOffers');
 

@@ -1,6 +1,43 @@
 const mongoose = require('mongoose');
 const { Task, TaskOffer, Staff, Room, Notification, AuditLog, ServiceRequest } = require('../models');
 const { normalizeDepartment, getDepartmentVariants } = require('../utils/department');
+const { getOfferTimeoutSeconds } = require('../config/env');
+const { PUBLIC_HOTEL_FIELDS } = require('../config/hotelFields');
+
+const PRIORITY_RANK = {
+  EMERGENCY: 5,
+  URGENT: 4,
+  HIGH: 3,
+  MEDIUM: 2,
+  NORMAL: 1,
+  LOW: 0
+};
+
+const getPriorityRank = (priority) => {
+  const key = String(priority || '').trim().toUpperCase();
+  return Object.prototype.hasOwnProperty.call(PRIORITY_RANK, key) ? PRIORITY_RANK[key] : -1;
+};
+
+const sortTasksByPriorityAndAge = (tasks) => {
+  return [...tasks].sort((a, b) => {
+    const rankDiff = getPriorityRank(b.priority) - getPriorityRank(a.priority);
+    if (rankDiff !== 0) return rankDiff;
+    const aTime = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const bTime = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    return aTime - bTime; // oldest first on priority ties
+  });
+};
+
+const getDuplicateOfferConflict = (err) => {
+  if (!err || err.code !== 11000) return null;
+  const keyPattern = err.keyPattern || {};
+  if (keyPattern.taskId) return 'TASK_ALREADY_OFFERED';
+  if (keyPattern.staffId) return 'STAFF_ALREADY_OFFERED';
+  const msg = String(err.message || '');
+  if (msg.includes('uniq_active_offer_per_task') || msg.includes('taskId')) return 'TASK_ALREADY_OFFERED';
+  if (msg.includes('uniq_active_offer_per_staff') || msg.includes('staffId')) return 'STAFF_ALREADY_OFFERED';
+  return 'DUPLICATE_OFFER';
+};
 
 const findTaskDoc = async (taskId) => {
   if (!taskId) return null;
@@ -112,41 +149,76 @@ class TaskService {
     await this.offerTaskToNextEligibleStaff(task._id);
 
     return await Task.findById(task._id)
-      .populate('hotelId')
+      .populate('hotelId', PUBLIC_HOTEL_FIELDS)
       .populate('roomId')
       .populate('assignedStaffId');
   }
 
-  async offerTask(taskId, staffId) {
+  /**
+   * Atomically creates a single active OFFERED record for (taskId, staffId).
+   * Sweeps expired-but-unswept offers first, handles E11000 partial unique index conflicts,
+   * and emits a notification ONLY when this call wins the atomic insert.
+   */
+  async _offerTaskAtomic(taskId, staffId) {
     const task = await findTaskDoc(taskId);
     if (!task) throw new Error('Task not found');
     if (task.status === 'DELETED' || task.isDeleted) {
-      return null;
+      return { created: false, conflict: 'TASK_DELETED', offer: null };
+    }
+    if (['ACCEPTED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'].includes(task.status) || task.assignedStaffId) {
+      return { created: false, conflict: 'TASK_UNAVAILABLE', offer: null };
     }
 
-    const offerTimeoutSec = parseInt(process.env.TASK_OFFER_TIMEOUT_SECONDS || process.env.TASK_OFFER_TIMEOUT || '60', 10);
-    const offerWindowMs = (offerTimeoutSec > 0 ? offerTimeoutSec : 60) * 1000;
-    const expiresAt = new Date(Date.now() + offerWindowMs);
+    const now = new Date();
+    // Sweep expired-but-unswept offers for both this task and this staff member before inserting
+    await TaskOffer.updateMany(
+      {
+        status: 'OFFERED',
+        expiresAt: { $lte: now },
+        $or: [{ taskId: task._id }, { staffId }]
+      },
+      { $set: { status: 'TIMEOUT', respondedAt: now } }
+    );
 
-    const offer = await TaskOffer.create({
-      taskId: task._id,
-      staffId: staffId,
-      hotelId: task.hotelId || task.hotel,
-      status: 'OFFERED',
-      offeredAt: new Date(),
-      expiresAt,
-      isDemo: task.isDemo || false
-    });
+    const offerTimeoutSec = getOfferTimeoutSeconds();
+    const expiresAt = new Date(now.getTime() + offerTimeoutSec * 1000);
 
-    task.status = 'PENDING';
-    task.offerStatus = 'OFFERED';
-    if (!task.offeredTo) task.offeredTo = [];
-    task.offeredTo.push(staffId);
-    await task.save();
+    let offer;
+    try {
+      offer = await TaskOffer.create({
+        taskId: task._id,
+        staffId,
+        hotelId: task.hotelId || task.hotel,
+        status: 'OFFERED',
+        offeredAt: now,
+        expiresAt,
+        isDemo: task.isDemo || false
+      });
+    } catch (err) {
+      const conflict = getDuplicateOfferConflict(err);
+      if (conflict) {
+        return { created: false, conflict, offer: null };
+      }
+      throw err;
+    }
+
+    // Update task state atomically without overwriting an already-claimed task
+    await Task.updateOne(
+      {
+        _id: task._id,
+        status: { $in: ['PENDING', 'OFFERED', 'ESCALATED'] },
+        assignedStaffId: null,
+        isDeleted: { $ne: true }
+      },
+      {
+        $set: { status: 'PENDING', offerStatus: 'OFFERED' },
+        $addToSet: { offeredTo: staffId }
+      }
+    );
 
     console.log(`[TASK OFFER CREATED]\nofferId: ${offer._id}\ntaskId: ${offer.taskId}\nstaffId: ${offer.staffId}\nhotelId: ${offer.hotelId}\nstatus: ${offer.status}\nofferedAt: ${offer.offeredAt.toISOString()}\nexpiresAt: ${offer.expiresAt.toISOString()}`);
 
-    // Create a staff notification for this new task offer
+    // Emit exactly ONE notification strictly AFTER winning the atomic insert
     try {
       const roomTxt = task.roomNumber ? `Room ${task.roomNumber}` : 'General';
       const prioTxt = task.priority ? `${task.priority} Priority` : 'Normal Priority';
@@ -155,7 +227,7 @@ class TaskService {
         recipientType: 'STAFF',
         recipientId: staffId,
         type: 'TASK_OFFER',
-        title: `🔔 New ${task.department} Task`,
+        title: `New ${task.department} Task`,
         body: `${roomTxt} · ${task.title || task.type || 'Service Request'} (${prioTxt})`,
         read: false,
         refType: 'Task',
@@ -165,7 +237,16 @@ class TaskService {
       console.warn('[TaskDispatcher] Notification error:', notifErr.message);
     }
 
-    return offer;
+    return { created: true, conflict: null, offer };
+  }
+
+  async offerTask(taskId, staffId) {
+    const result = await this._offerTaskAtomic(taskId, staffId);
+    if (result.created) return result.offer;
+    if (result.conflict === 'TASK_ALREADY_OFFERED') {
+      return await TaskOffer.findOne({ taskId, status: 'OFFERED', expiresAt: { $gt: new Date() } });
+    }
+    return null;
   }
 
   async offerTaskToNextEligibleStaff(taskId) {
@@ -283,9 +364,27 @@ class TaskService {
       return null;
     }
 
-    const selectedStaff = eligibleStaff[0];
-    console.log(`[ELIGIBLE STAFF]\nstaffCode: ${selectedStaff.staffCode || selectedStaff.staffId}\nhotelId: ${selectedStaff.hotelId || selectedStaff.hotel}\ndepartment: ${selectedStaff.department}\ndutyStatus: ${selectedStaff.dutyStatus || selectedStaff.duty}\navailability: ${selectedStaff.availability}\ncurrentTaskId: ${selectedStaff.currentTaskId}`);
-    return await this.offerTask(task._id, selectedStaff._id);
+    // Iterate through eligible candidates so a concurrent STAFF_ALREADY_OFFERED conflict moves to the next candidate
+    for (const selectedStaff of eligibleStaff) {
+      console.log(`[ELIGIBLE STAFF]\nstaffCode: ${selectedStaff.staffCode || selectedStaff.staffId}\nhotelId: ${selectedStaff.hotelId || selectedStaff.hotel}\ndepartment: ${selectedStaff.department}\ndutyStatus: ${selectedStaff.dutyStatus || selectedStaff.duty}\navailability: ${selectedStaff.availability}\ncurrentTaskId: ${selectedStaff.currentTaskId}`);
+      const attempt = await this._offerTaskAtomic(task._id, selectedStaff._id);
+      if (attempt.created) {
+        return attempt.offer;
+      }
+      if (attempt.conflict === 'TASK_ALREADY_OFFERED') {
+        return await TaskOffer.findOne({
+          taskId: task._id,
+          status: 'OFFERED',
+          expiresAt: { $gt: new Date() }
+        });
+      }
+      if (attempt.conflict === 'TASK_DELETED' || attempt.conflict === 'TASK_UNAVAILABLE') {
+        return null;
+      }
+    }
+
+    // All candidates raced and received another offer concurrently
+    return null;
   }
 
   async dispatchPendingTasksForHotelDepartment(hotelId, department) {
@@ -300,14 +399,15 @@ class TaskService {
       expiresAt: { $gt: new Date() }
     }).distinct('taskId');
 
-    const pendingTasks = await Task.find({
+    const rawPendingTasks = await Task.find({
       $or: [{ hotelId }, { hotel: hotelId }],
       department: { $in: deptMatch },
       status: { $in: ['PENDING', 'ESCALATED'] },
       isDeleted: { $ne: true },
       assignedStaffId: null,
       _id: { $nin: activeOfferTaskIds }
-    }).sort({ priority: -1, createdAt: 1 });
+    });
+    const pendingTasks = sortTasksByPriorityAndAge(rawPendingTasks);
 
     console.log(`[TaskDispatcher] Found ${pendingTasks.length} pending task(s) waiting in ${department} for hotel ${hotelId}`);
 
@@ -322,26 +422,15 @@ class TaskService {
   }
 
   async acceptTaskOffer(offerId, staffId) {
-    const offer = mongoose.Types.ObjectId.isValid(offerId) ? await TaskOffer.findById(offerId) : await TaskOffer.findOne({ $or: [{ _id: offerId }, { taskId: offerId }] });
-    if (!offer) {
+    const existingOffer = mongoose.Types.ObjectId.isValid(offerId)
+      ? await TaskOffer.findById(offerId)
+      : await TaskOffer.findOne({ $or: [{ _id: offerId }, { taskId: offerId }] });
+    if (!existingOffer) {
       throw new Error('Task offer not found');
     }
 
-    if (offer.staffId.toString() !== staffId.toString()) {
+    if (existingOffer.staffId.toString() !== staffId.toString()) {
       throw new Error('You are not authorized to accept this task offer');
-    }
-
-    if (offer.status !== 'OFFERED') {
-      throw new Error(`Cannot accept offer. Current status is ${offer.status}`);
-    }
-
-    if (new Date() > offer.expiresAt) {
-      offer.status = 'TIMEOUT';
-      offer.respondedAt = new Date();
-      await offer.save();
-
-      const durationSec = Math.max(1, Math.round(((offer.expiresAt || new Date()) - (offer.offeredAt || new Date())) / 1000));
-      throw new Error(`Task offer expired (${durationSec} second window exceeded)`);
     }
 
     const staff = await findStaffDoc(staffId);
@@ -349,68 +438,125 @@ class TaskService {
       throw new Error('Staff member not found');
     }
 
-    const isMgr = staff.department === 'manager' || staff.role === 'MANAGER';
+    const isMgr = normalizeDepartment(staff.department) === 'manager' || (staff.role || '').toUpperCase() === 'MANAGER';
     const duty = (staff.duty || staff.dutyStatus || '').toUpperCase();
     if (!isMgr && duty !== 'ON_DUTY' && duty !== 'ON') {
       throw new Error('Cannot accept task offer while OFF_DUTY. Please start duty first.');
     }
 
-    if (staff.availability === 'BUSY' || staff.currentTaskId) {
-      throw new Error('You are currently BUSY with another task');
+    const now = new Date();
+
+    // Step 1: Atomically claim the OFFER (strictly mutually exclusive with expiry/timeout/decline)
+    const offer = await TaskOffer.findOneAndUpdate(
+      {
+        _id: existingOffer._id,
+        staffId: staff._id,
+        status: 'OFFERED',
+        expiresAt: { $gt: now }
+      },
+      { $set: { status: 'ACCEPTED', respondedAt: now } },
+      { new: true }
+    );
+
+    if (!offer) {
+      const latest = await TaskOffer.findById(existingOffer._id);
+      if (latest && latest.status === 'OFFERED' && now >= latest.expiresAt) {
+        await TaskOffer.updateOne(
+          { _id: latest._id, status: 'OFFERED', expiresAt: { $lte: now } },
+          { $set: { status: 'TIMEOUT', respondedAt: now } }
+        );
+        const durationSec = Math.max(1, Math.round(((latest.expiresAt || now) - (latest.offeredAt || now)) / 1000));
+        throw new Error(`Task offer expired (${durationSec} second window exceeded)`);
+      }
+      throw new Error(`Cannot accept offer. Current status is ${latest ? latest.status : 'UNKNOWN'}`);
     }
 
-    // Atomically claim the task
+    // Step 2: Atomically claim the STAFF record so one employee cannot hold two tasks concurrently
+    const staffClaimConditions = [
+      { _id: staff._id },
+      { $or: [{ currentTaskId: null }, { currentTaskId: { $exists: false } }] },
+      { $or: [{ availability: { $in: ['AVAILABLE', 'available'] } }, { availabilityStatus: { $in: ['AVAILABLE', 'available'] } }] },
+      { enabled: { $ne: false } },
+      { accountStatus: { $nin: ['DISABLED', 'SUSPENDED', 'DELETED'] } }
+    ];
+    if (!isMgr) {
+      staffClaimConditions.push({
+        $or: [{ duty: { $in: ['ON', 'ON_DUTY'] } }, { dutyStatus: { $in: ['ON', 'ON_DUTY'] } }]
+      });
+    }
+
+    const claimedStaff = await Staff.findOneAndUpdate(
+      { $and: staffClaimConditions },
+      { $set: { availability: 'BUSY', currentTaskId: offer.taskId } },
+      { new: true }
+    );
+
+    if (!claimedStaff) {
+      // Rollback Step 1
+      await TaskOffer.updateOne(
+        { _id: offer._id, status: 'ACCEPTED' },
+        { $set: { status: 'OFFERED', respondedAt: null } }
+      );
+      throw new Error('You are currently BUSY with another task or no longer eligible.');
+    }
+
+    // Step 3: Atomically claim the TASK (hotel isolation + unclaimed check)
     const task = await Task.findOneAndUpdate(
       {
         _id: offer.taskId,
+        $or: [{ hotelId: offer.hotelId }, { hotel: offer.hotelId }],
         status: { $in: ['PENDING', 'OFFERED', 'ESCALATED'] },
-        assignedStaffId: null
+        assignedStaffId: null,
+        isDeleted: { $ne: true }
       },
       {
-        status: 'ACCEPTED',
-        offerStatus: 'ACCEPTED',
-        assignmentState: 'ASSIGNED',
-        assignedStaffId: staff._id,
-        assignedStaff: staff._id,
-        assignedStaffName: staff.name || staff.fullName,
-        acceptedAt: new Date()
+        $set: {
+          status: 'ACCEPTED',
+          offerStatus: 'ACCEPTED',
+          assignmentState: 'ASSIGNED',
+          assignedStaffId: claimedStaff._id,
+          assignedStaff: claimedStaff._id,
+          assignedStaffName: claimedStaff.name || claimedStaff.fullName,
+          acceptedAt: now
+        }
       },
       { new: true }
     );
 
     if (!task) {
+      // Rollback Steps 2 and 1
+      await Staff.updateOne(
+        { _id: claimedStaff._id, currentTaskId: offer.taskId },
+        { $set: { availability: 'AVAILABLE', currentTaskId: null } }
+      );
+      await TaskOffer.updateOne(
+        { _id: offer._id, status: 'ACCEPTED' },
+        { $set: { status: 'EXPIRED', respondedAt: now } }
+      );
       throw new Error('Task is no longer available or has already been assigned');
     }
-
-    offer.status = 'ACCEPTED';
-    offer.respondedAt = new Date();
-    await offer.save();
 
     // Expire any other open offers for this task
     await TaskOffer.updateMany(
       { taskId: task._id, _id: { $ne: offer._id }, status: 'OFFERED' },
-      { status: 'EXPIRED', respondedAt: new Date() }
+      { $set: { status: 'EXPIRED', respondedAt: now } }
     );
 
-    staff.availability = 'BUSY';
-    staff.currentTaskId = task._id;
-    await staff.save();
-
     await AuditLog.create({
-      performedBy: staff._id,
+      performedBy: claimedStaff._id,
       action: 'TASK_OFFER_ACCEPTED',
       entityType: 'Task',
       entityId: task._id.toString(),
-      details: { taskCode: task.taskCode || task.taskNumber, staffCode: staff.staffCode }
+      details: { taskCode: task.taskCode || task.taskNumber, staffCode: claimedStaff.staffCode }
     });
 
     await this.syncServiceRequestStatus(task, 'ACCEPTED', {
-      assignedStaffId: staff._id,
-      assignedStaffName: staff.name || staff.fullName
+      assignedStaffId: claimedStaff._id,
+      assignedStaffName: claimedStaff.name || claimedStaff.fullName
     });
 
-    console.log(`[TaskDispatcher] Task ${task.taskCode} successfully ACCEPTED by staff ${staff.staffCode} (${staff.name})`);
-    return { task, offer, staff };
+    console.log(`[TaskDispatcher] Task ${task.taskCode} successfully ACCEPTED by staff ${claimedStaff.staffCode} (${claimedStaff.name})`);
+    return { task, offer, staff: claimedStaff };
   }
 
   async acceptTask(taskIdOrOfferId, staffId) {
@@ -427,49 +573,99 @@ class TaskService {
 
     const staff = await findStaffDoc(staffId);
     if (!staff) throw new Error('Staff not found');
-    if (staff.availability === 'BUSY' || staff.currentTaskId) {
+
+    const isMgr = normalizeDepartment(staff.department) === 'manager' || (staff.role || '').toUpperCase() === 'MANAGER';
+    const duty = (staff.duty || staff.dutyStatus || '').toUpperCase();
+    if (!isMgr && duty !== 'ON_DUTY' && duty !== 'ON') {
+      throw new Error('Cannot accept task while OFF_DUTY. Please start duty first.');
+    }
+
+    const targetTask = await findTaskDoc(taskIdOrOfferId);
+    if (!targetTask || targetTask.isDeleted) throw new Error('Task not found');
+
+    const staffHotel = String(staff.hotelId?._id || staff.hotelId || staff.hotel || '');
+    const taskHotel = String(targetTask.hotelId?._id || targetTask.hotelId || targetTask.hotel || '');
+    const staffAccess = (staff.hotelAccess || []).map(String);
+    if (staffHotel && taskHotel && staffHotel !== taskHotel && !staffAccess.includes(taskHotel)) {
+      throw new Error('Forbidden: Cannot accept task from another hotel property');
+    }
+
+    const now = new Date();
+    const claimedStaff = await Staff.findOneAndUpdate(
+      {
+        $and: [
+          { _id: staff._id },
+          { $or: [{ currentTaskId: null }, { currentTaskId: { $exists: false } }] },
+          { $or: [{ availability: { $in: ['AVAILABLE', 'available'] } }, { availabilityStatus: { $in: ['AVAILABLE', 'available'] } }] },
+          { enabled: { $ne: false } },
+          { accountStatus: { $nin: ['DISABLED', 'SUSPENDED', 'DELETED'] } }
+        ]
+      },
+      { $set: { availability: 'BUSY', currentTaskId: targetTask._id } },
+      { new: true }
+    );
+
+    if (!claimedStaff) {
       throw new Error('You are currently BUSY with another task');
     }
 
     const task = await Task.findOneAndUpdate(
       {
-        $or: [
-          { _id: mongoose.Types.ObjectId.isValid(taskIdOrOfferId) ? taskIdOrOfferId : null },
-          { taskCode: taskIdOrOfferId },
-          { taskNumber: taskIdOrOfferId }
-        ],
+        _id: targetTask._id,
         status: { $in: ['PENDING', 'OFFERED', 'ESCALATED'] },
-        assignedStaffId: null
+        assignedStaffId: null,
+        isDeleted: { $ne: true }
       },
       {
-        status: 'ACCEPTED',
-        offerStatus: 'ACCEPTED',
-        assignmentState: 'ASSIGNED',
-        assignedStaffId: staff._id,
-        assignedStaff: staff._id,
-        assignedStaffName: staff.name || staff.fullName,
-        acceptedAt: new Date()
+        $set: {
+          status: 'ACCEPTED',
+          offerStatus: 'ACCEPTED',
+          assignmentState: 'ASSIGNED',
+          assignedStaffId: claimedStaff._id,
+          assignedStaff: claimedStaff._id,
+          assignedStaffName: claimedStaff.name || claimedStaff.fullName,
+          acceptedAt: now
+        }
       },
       { new: true }
     );
 
-    if (!task) throw new Error('Task not found or already assigned');
+    if (!task) {
+      await Staff.updateOne(
+        { _id: claimedStaff._id, currentTaskId: targetTask._id },
+        { $set: { availability: 'AVAILABLE', currentTaskId: null } }
+      );
+      throw new Error('Task not found or already assigned');
+    }
 
-    staff.availability = 'BUSY';
-    staff.currentTaskId = task._id;
-    await staff.save();
+    await TaskOffer.updateMany(
+      { taskId: task._id, status: 'OFFERED' },
+      { $set: { status: 'EXPIRED', respondedAt: now } }
+    );
 
     await this.syncServiceRequestStatus(task, 'ACCEPTED', {
-      assignedStaffId: staff._id,
-      assignedStaffName: staff.name || staff.fullName
+      assignedStaffId: claimedStaff._id,
+      assignedStaffName: claimedStaff.name || claimedStaff.fullName
     });
 
     return task;
   }
 
+  /**
+   * Manual Manager Assignment Rules (explicit):
+   * - Manager role and manager ON_DUTY are enforced by taskController.assignTask.
+   * - Target staff must belong to the same hotel (or authorized hotelAccess), match the task's
+   *   canonical department, have an enabled account, and be AVAILABLE with no currentTaskId.
+   * - Target task must be unassigned and in an assignable state (PENDING, OFFERED, ESCALATED).
+   * - Bypasses the automatic offer timer; claims Staff then Task atomically with rollback.
+   */
   async assignTask(taskId, staffId, managerStaffId = null) {
     const task = await findTaskDoc(taskId);
-    if (!task) throw new Error('Task not found');
+    if (!task || task.isDeleted) throw new Error('Task not found');
+
+    if (!['PENDING', 'OFFERED', 'ESCALATED'].includes(task.status) || task.assignedStaffId) {
+      throw new Error(`Task cannot be manually assigned in status '${task.status}'`);
+    }
 
     const staff = await findStaffDoc(staffId);
     if (!staff) throw new Error('Staff member not found');
@@ -482,117 +678,158 @@ class TaskService {
       throw new Error('Staff member belongs to a different hotel property');
     }
 
-    // Department match check
-    const deptMatch = (task.department === 'FOOD_AND_BEVERAGE' || task.department === 'FNB' || task.department === 'fnb')
-      ? ['FNB', 'FOOD_AND_BEVERAGE', 'fnb', 'food_and_beverage']
-      : [task.department, (task.department || '').toLowerCase(), (task.department || '').toUpperCase()];
-
+    // Canonical department match check
+    const deptMatch = getDepartmentVariants(task.department);
     if (!deptMatch.includes(staff.department)) {
       throw new Error(`Staff department (${staff.department}) does not match task department (${task.department})`);
     }
 
     // Account status check
-    if (staff.enabled === false || staff.accountStatus === 'DISABLED' || staff.accountStatus === 'DELETED') {
-      throw new Error('Staff account is disabled');
+    if (staff.enabled === false || staff.accountStatus === 'DISABLED' || staff.accountStatus === 'DELETED' || staff.accountStatus === 'SUSPENDED') {
+      throw new Error('Staff account is disabled or suspended');
     }
 
-    // Current availability check
-    if (staff.availability === 'BUSY' || staff.currentTaskId) {
+    const now = new Date();
+
+    // Atomically claim staff first
+    const claimedStaff = await Staff.findOneAndUpdate(
+      {
+        $and: [
+          { _id: staff._id },
+          { $or: [{ currentTaskId: null }, { currentTaskId: { $exists: false } }] },
+          { $or: [{ availability: { $in: ['AVAILABLE', 'available'] } }, { availabilityStatus: { $in: ['AVAILABLE', 'available'] } }] },
+          { enabled: { $ne: false } },
+          { accountStatus: { $nin: ['DISABLED', 'SUSPENDED', 'DELETED'] } }
+        ]
+      },
+      { $set: { availability: 'BUSY', currentTaskId: task._id } },
+      { new: true }
+    );
+
+    if (!claimedStaff) {
       throw new Error('Staff member is currently busy with another task');
     }
 
-    // Directly assign the task (bypassing 15s offer cycle as per requirements)
-    task.status = 'ACCEPTED';
-    task.offerStatus = 'ACCEPTED';
-    task.assignmentState = 'ASSIGNED';
-    task.assignedStaffId = staff._id;
-    task.assignedStaff = staff._id;
-    task.assignedStaffName = staff.name || staff.fullName;
-    task.acceptedAt = new Date();
-    await task.save();
+    // Atomically claim task (rollback staff if task was claimed concurrently)
+    const claimedTask = await Task.findOneAndUpdate(
+      {
+        _id: task._id,
+        status: { $in: ['PENDING', 'OFFERED', 'ESCALATED'] },
+        assignedStaffId: null,
+        isDeleted: { $ne: true }
+      },
+      {
+        $set: {
+          status: 'ACCEPTED',
+          offerStatus: 'ACCEPTED',
+          assignmentState: 'ASSIGNED',
+          assignedStaffId: claimedStaff._id,
+          assignedStaff: claimedStaff._id,
+          assignedStaffName: claimedStaff.name || claimedStaff.fullName,
+          acceptedAt: now
+        }
+      },
+      { new: true }
+    );
+
+    if (!claimedTask) {
+      await Staff.updateOne(
+        { _id: claimedStaff._id, currentTaskId: task._id },
+        { $set: { availability: 'AVAILABLE', currentTaskId: null } }
+      );
+      throw new Error('Task is no longer available or has already been assigned');
+    }
 
     // Expire any active offers for this task
     await TaskOffer.updateMany(
-      { taskId: task._id, status: 'OFFERED' },
-      { status: 'EXPIRED', respondedAt: new Date() }
+      { taskId: claimedTask._id, status: 'OFFERED' },
+      { $set: { status: 'EXPIRED', respondedAt: now } }
     );
 
-    // Update staff status
-    staff.availability = 'BUSY';
-    staff.currentTaskId = task._id;
-    await staff.save();
-
     await AuditLog.create({
-      performedBy: managerStaffId || staff._id,
+      performedBy: managerStaffId || claimedStaff._id,
       action: 'MANAGER_ASSIGN_TASK',
       entityType: 'Task',
-      entityId: task._id.toString(),
-      details: { taskCode: task.taskCode, staffCode: staff.staffCode, staffName: staff.name }
+      entityId: claimedTask._id.toString(),
+      details: { taskCode: claimedTask.taskCode, staffCode: claimedStaff.staffCode, staffName: claimedStaff.name }
     });
 
-    await this.syncServiceRequestStatus(task, 'ACCEPTED', {
-      assignedStaffId: staff._id,
-      assignedStaffName: staff.name || staff.fullName
+    await this.syncServiceRequestStatus(claimedTask, 'ACCEPTED', {
+      assignedStaffId: claimedStaff._id,
+      assignedStaffName: claimedStaff.name || claimedStaff.fullName
     });
 
     try {
-      const roomTxt = task.roomNumber ? `Room ${task.roomNumber}` : 'General';
+      const roomTxt = claimedTask.roomNumber ? `Room ${claimedTask.roomNumber}` : 'General';
       await Notification.create({
-        hotelId: task.hotelId || task.hotel,
+        hotelId: claimedTask.hotelId || claimedTask.hotel,
         recipientType: 'STAFF',
-        recipientId: staff._id,
+        recipientId: claimedStaff._id,
         type: 'TASK_ASSIGNED',
-        title: `📋 Task Assigned by Manager`,
-        body: `${roomTxt} · ${task.title || task.type} has been assigned to you.`,
+        title: `Task Assigned by Manager`,
+        body: `${roomTxt} · ${claimedTask.title || claimedTask.type} has been assigned to you.`,
         read: false,
         refType: 'Task',
-        refId: task._id
+        refId: claimedTask._id
       });
     } catch (notifErr) {
       console.warn('[TaskService] Notification error on manual assign:', notifErr.message);
     }
 
-    console.log(`[TaskManager] Task ${task.taskCode} manually ASSIGNED to staff ${staff.staffCode} (${staff.name})`);
-    return await Task.findById(task._id)
-      .populate('hotelId')
+    console.log(`[TaskManager] Task ${claimedTask.taskCode} manually ASSIGNED to staff ${claimedStaff.staffCode} (${claimedStaff.name})`);
+    return await Task.findById(claimedTask._id)
+      .populate('hotelId', PUBLIC_HOTEL_FIELDS)
       .populate('roomId')
       .populate('assignedStaffId');
   }
 
   async timeoutTaskOffer(offerId) {
-    const offer = mongoose.Types.ObjectId.isValid(offerId) ? await TaskOffer.findById(offerId) : await TaskOffer.findOne({ $or: [{ _id: offerId }, { taskId: offerId }] });
-    if (!offer) return { success: true, message: 'Offer not found' };
-    if (offer.status === 'OFFERED') {
-      offer.status = 'TIMEOUT';
-      offer.respondedAt = new Date();
-      await offer.save();
-      console.log(`[TaskDispatcher] TaskOffer ${offerId} TIMED OUT. Attempting re-dispatch for Task ${offer.taskId}...`);
-      await this.offerTaskToNextEligibleStaff(offer.taskId);
+    const existing = mongoose.Types.ObjectId.isValid(offerId)
+      ? await TaskOffer.findById(offerId)
+      : await TaskOffer.findOne({ $or: [{ _id: offerId }, { taskId: offerId }] });
+    if (!existing) return { success: true, message: 'Offer not found' };
+
+    const now = new Date();
+    const timedOut = await TaskOffer.findOneAndUpdate(
+      { _id: existing._id, status: 'OFFERED' },
+      { $set: { status: 'TIMEOUT', respondedAt: now } },
+      { new: true }
+    );
+
+    if (timedOut) {
+      console.log(`[TaskDispatcher] TaskOffer ${offerId} TIMED OUT. Attempting re-dispatch for Task ${timedOut.taskId}...`);
+      await this.offerTaskToNextEligibleStaff(timedOut.taskId);
     }
     return { success: true, message: 'Offer timed out and passed to next eligible worker.' };
   }
 
   async declineTaskOffer(offerId, staffId) {
-    const offer = mongoose.Types.ObjectId.isValid(offerId) ? await TaskOffer.findById(offerId) : await TaskOffer.findOne({ $or: [{ _id: offerId }, { taskId: offerId }] });
-    if (!offer) throw new Error('Task offer not found');
+    const existing = mongoose.Types.ObjectId.isValid(offerId)
+      ? await TaskOffer.findById(offerId)
+      : await TaskOffer.findOne({ $or: [{ _id: offerId }, { taskId: offerId }] });
+    if (!existing) throw new Error('Task offer not found');
 
-    if (offer.staffId.toString() !== staffId.toString()) {
+    if (existing.staffId.toString() !== staffId.toString()) {
       throw new Error('You are not authorized to decline this task offer');
     }
 
-    offer.status = 'DECLINED';
-    offer.respondedAt = new Date();
-    await offer.save();
+    const declined = await TaskOffer.findOneAndUpdate(
+      { _id: existing._id, staffId: existing.staffId, status: 'OFFERED' },
+      { $set: { status: 'DECLINED', respondedAt: new Date() } },
+      { new: true }
+    );
 
-    const task = await findTaskDoc(offer.taskId);
-    if (task) {
-      if (!task.declinedBy) task.declinedBy = [];
-      task.declinedBy.push(staffId);
-      await task.save();
+    if (!declined) {
+      return { success: true, message: 'Offer is no longer active.' };
     }
 
-    console.log(`[TaskDispatcher] TaskOffer ${offerId} DECLINED by staff ${staffId}. Attempting re-dispatch for Task ${offer.taskId}...`);
-    await this.offerTaskToNextEligibleStaff(offer.taskId);
+    await Task.updateOne(
+      { _id: declined.taskId },
+      { $addToSet: { declinedBy: staffId } }
+    );
+
+    console.log(`[TaskDispatcher] TaskOffer ${offerId} DECLINED by staff ${staffId}. Attempting re-dispatch for Task ${declined.taskId}...`);
+    await this.offerTaskToNextEligibleStaff(declined.taskId);
 
     return { success: true, message: 'Offer declined. Passed to next eligible staff.' };
   }
@@ -741,10 +978,13 @@ class TaskService {
 
       for (const exp of expiredOffers) {
         try {
-          exp.status = 'TIMEOUT';
-          exp.respondedAt = now;
-          await exp.save();
-          await this.offerTaskToNextEligibleStaff(exp.taskId);
+          const timedOut = await TaskOffer.findOneAndUpdate(
+            { _id: exp._id, status: 'OFFERED', expiresAt: { $lte: now } },
+            { $set: { status: 'TIMEOUT', respondedAt: now } },
+            { new: true }
+          );
+          if (!timedOut) continue;
+          await this.offerTaskToNextEligibleStaff(timedOut.taskId);
         } catch (subErr) {
           console.warn('[TaskService] Sub-error timing out offer:', subErr.message);
         }
@@ -765,7 +1005,7 @@ class TaskService {
         (staff.enabled !== false && staff.accountStatus !== 'DISABLED')
       ) {
         const targetHotelId = staff.hotelId?._id || staff.hotelId || staff.hotel;
-        const deptVariants = [String(staff.department).toUpperCase(), String(staff.department).toLowerCase()];
+        const deptVariants = getDepartmentVariants(staff.department);
         const hasPendingTask = await Task.exists({
           hotelId: targetHotelId,
           department: { $in: deptVariants },
@@ -934,11 +1174,14 @@ class TaskService {
         });
         for (const exp of expiredOffers) {
           try {
-            exp.status = 'TIMEOUT';
-            exp.respondedAt = now;
-            await exp.save();
-            console.log(`[TaskDispatcher] Background job timed out offer ${exp._id}. Re-dispatching task ${exp.taskId}...`);
-            await this.offerTaskToNextEligibleStaff(exp.taskId);
+            const timedOut = await TaskOffer.findOneAndUpdate(
+              { _id: exp._id, status: 'OFFERED', expiresAt: { $lt: now } },
+              { $set: { status: 'TIMEOUT', respondedAt: now } },
+              { new: true }
+            );
+            if (!timedOut) continue;
+            console.log(`[TaskDispatcher] Background job timed out offer ${timedOut._id}. Re-dispatching task ${timedOut.taskId}...`);
+            await this.offerTaskToNextEligibleStaff(timedOut.taskId);
           } catch (subErr) {
             console.warn('[TaskService] Expiry interval sub-error:', subErr.message);
           }

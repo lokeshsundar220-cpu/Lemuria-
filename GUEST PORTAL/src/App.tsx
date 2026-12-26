@@ -62,6 +62,7 @@ export const App: React.FC = () => {
   const [pendingUser, setPendingUser] = useState<{ name: string; email: string; mobile: string } | null>(null);
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [reservation, setReservation] = useState<Reservation | null>(null);
+  const [activeWifi, setActiveWifi] = useState<{ ssid: string; password: string } | null>(null);
   const [requests, setRequests] = useState<ServiceRequest[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [guestDataError, setGuestDataError] = useState<string | null>(null);
@@ -172,9 +173,19 @@ export const App: React.FC = () => {
         const activeStay = bookings.find((b) => b.status === 'CHECKED_IN');
         const pendingStay = bookings.find((b) => b.status === 'CHECK_IN_PENDING' && !b.isExpired);
         const bookedStay = bookings.find((b) => b.status === 'BOOKED' && !b.isExpired);
-        setReservation(activeStay || pendingStay || bookedStay || null);
+        const selected = activeStay || pendingStay || bookedStay || null;
+        setReservation(selected);
+        if (activeStay) {
+          api.reservations
+            .getWifiCredentials(activeStay._id || activeStay.id)
+            .then((creds) => setActiveWifi(creds))
+            .catch(() => setActiveWifi(null));
+        } else {
+          setActiveWifi(null);
+        }
       } else {
         setReservation(null);
+        setActiveWifi(null);
       }
     } else {
       errors.push('bookings');
@@ -268,6 +279,7 @@ export const App: React.FC = () => {
 
   const routeBase = route.split('/')[0];
   const isCheckedIn = reservation?.status === 'CHECKED_IN';
+  const reservationWithWifi = reservation && isCheckedIn ? { ...reservation, wifi: activeWifi } : reservation;
 
   useEffect(() => {
     if (protectedRoutes.includes(routeBase) && !user) {
@@ -327,6 +339,7 @@ export const App: React.FC = () => {
     setUser(null);
     setReservations([]);
     setReservation(null);
+    setActiveWifi(null);
     setRequests([]);
     setNotifications([]);
     setGuestDataError(null);
@@ -601,7 +614,7 @@ export const App: React.FC = () => {
         {mainRoute === 'dashboard' && user && (
           <DashboardPage
             user={user}
-            reservation={reservation}
+            reservation={reservationWithWifi}
             hotels={hotels}
             requests={requests}
             isCheckedIn={isCheckedIn}
@@ -629,7 +642,7 @@ export const App: React.FC = () => {
 
         {mainRoute === 'stay' && (
           <StayHubPage
-            reservation={reservation}
+            reservation={reservationWithWifi}
             onNavigate={navigate}
             onToast={showToast}
           />

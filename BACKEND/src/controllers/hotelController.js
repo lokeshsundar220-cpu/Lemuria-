@@ -1,5 +1,6 @@
 const { Hotel } = require('../models');
 const { successResponse, errorResponse } = require('../utils/response');
+const { PUBLIC_HOTEL_FIELDS, stripHotelSecrets } = require('../config/hotelFields');
 
 /**
  * Get list of hotels
@@ -16,7 +17,7 @@ const getAllHotels = async (req, res, next) => {
         filter.starRating = { $gte: parsedRating };
       }
     }
-    const hotels = await Hotel.find(filter).sort({ starRating: -1, name: 1 });
+    const hotels = await Hotel.find(filter).select(PUBLIC_HOTEL_FIELDS).sort({ starRating: -1, name: 1 });
     return successResponse(res, 200, 'Hotels fetched successfully', hotels);
   } catch (error) {
     return next(error);
@@ -31,7 +32,7 @@ const getHotelById = async (req, res, next) => {
     const { id } = req.params;
     let hotel = null;
     if (id.match(/^[0-9a-fA-F]{24}$/)) {
-      hotel = await Hotel.findById(id);
+      hotel = await Hotel.findById(id).select(PUBLIC_HOTEL_FIELDS);
     }
     if (!hotel) {
       hotel = await Hotel.findOne({
@@ -40,7 +41,7 @@ const getHotelById = async (req, res, next) => {
           { code: id.toLowerCase() },
           { name: new RegExp(id, 'i') }
         ]
-      });
+      }).select(PUBLIC_HOTEL_FIELDS);
     }
     if (!hotel) {
       return errorResponse(res, 404, 'Hotel not found');
@@ -96,7 +97,7 @@ const createHotel = async (req, res, next) => {
       dining: dining || '',
       facilities: facilities || ''
     });
-    return successResponse(res, 201, 'Hotel created successfully', hotel);
+    return successResponse(res, 201, 'Hotel created successfully', stripHotelSecrets(hotel));
   } catch (error) {
     return next(error);
   }
