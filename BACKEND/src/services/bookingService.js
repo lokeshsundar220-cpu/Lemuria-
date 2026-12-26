@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const { Reservation, Room, RoomType, Hotel, Guest, Task, ServiceRequest, TaskOffer, AuditLog } = require('../models');
 const taskService = require('./taskService');
+const { isDateInPast, isReservationExpired } = require('../utils/reservationLifecycle');
 
 class BookingService {
   async checkRoomAvailability(roomId, checkInDate, checkOutDate, excludeReservationId = null) {
@@ -161,6 +162,11 @@ class BookingService {
       throw new Error('Check-out date must be after check-in date');
     }
 
+    const hotelTimeZone = hotel.timezone || 'Asia/Kolkata';
+    if (isDateInPast(checkIn, hotelTimeZone)) {
+      throw new Error('Check-in date cannot be in the past');
+    }
+
     const isAvailable = await this.checkRoomAvailability(actualRoomId, checkIn, checkOut);
     if (!isAvailable) {
       const alternativeRooms = await this.getAvailableRooms(actualHotelId, checkIn, checkOut, room.roomTypeId || room.type);
@@ -237,7 +243,7 @@ class BookingService {
       resId = reservationId._id;
     }
 
-    const reservation = await Reservation.findById(resId);
+    const reservation = await Reservation.findById(resId).populate('hotelId', 'timezone');
     if (!reservation) throw new Error('Reservation not found');
 
     if (gId && reservation.guestId && reservation.guestId.toString() !== gId.toString()) {
@@ -246,6 +252,10 @@ class BookingService {
 
     if (reservation.status !== 'BOOKED') {
       throw new Error(`Cannot request check-in for status '${reservation.status}'`);
+    }
+
+    if (isReservationExpired(reservation)) {
+      throw new Error('This reservation has expired and cannot be checked in.');
     }
 
     reservation.status = 'CHECK_IN_PENDING';
@@ -275,11 +285,15 @@ class BookingService {
       rId = staffIdOrOptions.roomId;
     }
 
-    const reservation = await Reservation.findById(reservationId).populate('roomId');
+    const reservation = await Reservation.findById(reservationId).populate('roomId').populate('hotelId', 'timezone');
     if (!reservation) throw new Error('Reservation not found');
 
     if (!['BOOKED', 'CHECK_IN_PENDING'].includes(reservation.status)) {
       throw new Error(`Cannot check in reservation in status '${reservation.status}'`);
+    }
+
+    if (isReservationExpired(reservation)) {
+      throw new Error('This reservation has expired and cannot be checked in.');
     }
 
     const keyCardPin = Math.floor(1000 + Math.random() * 9000).toString();

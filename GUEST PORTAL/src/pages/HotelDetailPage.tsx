@@ -35,6 +35,9 @@ interface Room {
 interface HotelDetailPageProps {
   hotel: Hotel;
   rooms: Room[];
+  isRoomsLoading?: boolean;
+  roomsError?: string | null;
+  onRetryRooms?: () => void;
   onNavigate: (route: string) => void;
 }
 
@@ -44,6 +47,9 @@ const stars = (n: number) => '★'.repeat(n) + '☆'.repeat(5 - n);
 export const HotelDetailPage: React.FC<HotelDetailPageProps> = ({
   hotel,
   rooms,
+  isRoomsLoading = false,
+  roomsError = null,
+  onRetryRooms,
   onNavigate
 }) => {
   const hotelIndex = ['grand', 'bay', 'hills'].indexOf(hotel.id);
@@ -80,7 +86,24 @@ export const HotelDetailPage: React.FC<HotelDetailPageProps> = ({
       </div>
 
       <h2 style={{ marginTop: '32px' }}>Available rooms</h2>
-      {rooms.length > 0 ? (
+      {isRoomsLoading ? (
+        <div className="grid">
+          {[1, 2].map((i) => (
+            <div key={i} className="sk" style={{ height: '240px' }} />
+          ))}
+        </div>
+      ) : roomsError ? (
+        <div className="card center" style={{ border: '1px solid #f87171' }}>
+          <div className="ic">⚠</div>
+          <h3>Unable to load rooms</h3>
+          <p className="mute">{roomsError}</p>
+          {onRetryRooms && (
+            <button className="btn gold" onClick={onRetryRooms}>
+              Retry Loading Rooms
+            </button>
+          )}
+        </div>
+      ) : rooms.length > 0 ? (
         <div className="grid">
           {rooms.map((r, k) => (
             <article key={r.id} className="card">

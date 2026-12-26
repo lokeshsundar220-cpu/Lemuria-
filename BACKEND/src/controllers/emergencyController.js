@@ -1,5 +1,14 @@
 const { Emergency, Reservation, Notification, Staff } = require('../models');
 const { successResponse, errorResponse } = require('../utils/response');
+const { getDepartmentVariants } = require('../utils/department');
+
+const staffCanAccessHotel = (staff, targetHotelId) => {
+  if (!staff || !targetHotelId) return false;
+  const staffHotelId = String(staff.hotelId?._id || staff.hotelId || staff.hotel || '');
+  const access = Array.isArray(staff.hotelAccess) ? staff.hotelAccess.map(String) : [];
+  const target = String(targetHotelId);
+  return staffHotelId === target || access.includes(target);
+};
 
 const createEmergencyRequest = async (req, res, next) => {
   try {
@@ -24,8 +33,12 @@ const createEmergencyRequest = async (req, res, next) => {
       return errorResponse(res, 400, 'Free-text emergency description is required');
     }
 
-    const count = await Emergency.countDocuments();
-    const emergencyId = `EMG-${String(count + 101).padStart(4, '0')}`;
+    let count = await Emergency.countDocuments();
+    let emergencyId = `EMG-${String(count + 101).padStart(4, '0')}`;
+    while (await Emergency.exists({ emergencyId })) {
+      count++;
+      emergencyId = `EMG-${String(count + 101).padStart(4, '0')}`;
+    }
 
     const emergency = await Emergency.create({
       emergencyId,
@@ -40,10 +53,17 @@ const createEmergencyRequest = async (req, res, next) => {
       acknowledged: false
     });
 
+    const alertDepts = [
+      ...getDepartmentVariants('reception'),
+      ...getDepartmentVariants('manager')
+    ];
     const onDutyStaff = await Staff.find({
-      hotelId: activeStay.hotelId,
-      department: { $in: ['RECEPTION', 'MANAGER'] },
-      enabled: true
+      $and: [
+        { $or: [{ hotelId: activeStay.hotelId }, { hotel: activeStay.hotelId }, { hotelAccess: activeStay.hotelId }] },
+        { department: { $in: alertDepts } },
+        { enabled: { $ne: false } },
+        { accountStatus: { $nin: ['DISABLED', 'SUSPENDED', 'DELETED'] } }
+      ]
     });
 
     for (const staffMember of onDutyStaff) {
@@ -75,6 +95,10 @@ const respondToEmergency = async (req, res, next) => {
     const emergency = await Emergency.findById(id);
     if (!emergency) return errorResponse(res, 404, 'Emergency record not found');
 
+    if (!staffCanAccessHotel(req.staff, emergency.hotelId)) {
+      return errorResponse(res, 403, 'Forbidden: Cannot respond to an emergency from another hotel property');
+    }
+
     emergency.status = 'RESPONDING';
     emergency.acknowledged = true;
     emergency.acknowledgedBy = staffId;
@@ -94,6 +118,10 @@ const resolveEmergency = async (req, res, next) => {
 
     const emergency = await Emergency.findById(id);
     if (!emergency) return errorResponse(res, 404, 'Emergency record not found');
+
+    if (!staffCanAccessHotel(req.staff, emergency.hotelId)) {
+      return errorResponse(res, 403, 'Forbidden: Cannot resolve an emergency from another hotel property');
+    }
 
     emergency.status = 'RESOLVED';
     emergency.resolvedAt = new Date();

@@ -11,6 +11,7 @@ interface Reservation {
   guests: number;
   total: number;
   status: string;
+  isExpired?: boolean;
   checkedInAt?: number | null;
 }
 
@@ -40,7 +41,10 @@ export const BookingDetailsPage: React.FC<BookingDetailsPageProps> = ({
     );
   }
 
-  const getStatusBadge = (status: string) => {
+  const getStatusBadge = (status: string, isExpired?: boolean) => {
+    if (isExpired) {
+      return <span className="badge b-grey">Expired</span>;
+    }
     switch (status) {
       case 'CHECK_IN_PENDING':
         return <span className="badge b-amber">Check-in pending</span>;
@@ -59,7 +63,7 @@ export const BookingDetailsPage: React.FC<BookingDetailsPageProps> = ({
     <>
       <div className="stay">
         <div className="row" style={{ justifyContent: 'space-between' }}>
-          {getStatusBadge(reservation.status)}
+          {getStatusBadge(reservation.status, reservation.isExpired)}
           <span style={{ color: '#9fb1c3' }}>{reservation.id}</span>
         </div>
         <h2 style={{ marginTop: '12px' }}>Your reservation</h2>

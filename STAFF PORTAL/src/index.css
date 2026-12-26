@@ -849,6 +849,17 @@ tr:hover td {
   pointer-events: none;
 }
 
+.login-brand {
+  font-size: clamp(26px, 6vw, 36px);
+  padding: 0;
+}
+
+.login-title {
+  font-size: clamp(22px, 4.5vw, 30px);
+  margin: 22px 0 10px;
+  line-height: 1.2;
+}
+
 .lr {
   display: grid;
   place-items: center;
@@ -1366,11 +1377,15 @@ tr:hover td {
   }
 
   .lh {
-    padding: clamp(24px, 6vw, 36px) clamp(16px, 4vw, 24px);
+    padding: clamp(20px, 5vw, 36px) clamp(16px, 4vw, 24px);
   }
 
   .lr {
-    padding: clamp(18px, 5vw, 28px) clamp(12px, 3vw, 20px);
+    padding: clamp(16px, 4vw, 28px) clamp(12px, 3vw, 20px);
+  }
+
+  .lr .card {
+    padding: 20px 16px;
   }
 
   .bn {

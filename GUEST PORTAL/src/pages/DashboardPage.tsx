@@ -1,11 +1,14 @@
 import React from 'react';
-import { Reservation, User, ServiceRequest } from '../services/api';
+import { Reservation, User, ServiceRequest, Hotel } from '../services/api';
 
 interface DashboardPageProps {
   user: User;
   reservation: Reservation | null;
+  hotels?: Hotel[];
   requests?: ServiceRequest[];
   isCheckedIn: boolean;
+  dataError?: string | null;
+  onRetryData?: () => void;
   onOpenServiceModal: (dept: string, item: string) => void;
   onNavigate: (route: string) => void;
   onToast: (msg: string) => void;
@@ -45,7 +48,10 @@ const SERVICE_CATEGORIES = [
   }
 ];
 
-const getStatusBadge = (status: string) => {
+const getStatusBadge = (status: string, isExpired = false) => {
+  if (isExpired) {
+    return <span className="badge b-grey">Expired</span>;
+  }
   const norm = (status || '').toUpperCase();
   switch (norm) {
     case 'CHECK_IN_PENDING':
@@ -73,12 +79,20 @@ const getRequestBadgeClass = (status: string) => {
 export const DashboardPage: React.FC<DashboardPageProps> = ({
   user,
   reservation,
+  hotels = [],
   requests = [],
   isCheckedIn,
+  dataError = null,
+  onRetryData,
   onOpenServiceModal,
   onNavigate,
   onToast
 }) => {
+  const cityNames = Array.from(new Set(hotels.map((h) => h.city).filter(Boolean)));
+  const citiesSummary =
+    cityNames.length > 1
+      ? `${cityNames.slice(0, -1).join(', ')} & ${cityNames[cityNames.length - 1]}`
+      : cityNames[0] || 'across India';
   const getGreeting = () => {
     const h = new Date().getHours();
     return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
@@ -126,6 +140,18 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         </div>
       </div>
 
+      {/* Connection / partial load warning */}
+      {dataError && (
+        <div className="box warn" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+          <span>{dataError}</span>
+          {onRetryData && (
+            <button type="button" className="btn sm gold" onClick={onRetryData}>
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Primary Stay Card */}
       {!reservation ? (
         <div className="stay-card empty-stay">
@@ -133,7 +159,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             <span style={{ fontSize: '2.5rem' }}>🏰</span>
             <h2 style={{ color: 'var(--white)', margin: '8px 0' }}>No Active Booking Found</h2>
             <p style={{ color: '#cbd6e2', maxWidth: '420px', margin: '0 auto 18px' }}>
-              Experience authentic Indian luxury hospitality across Mumbai, Goa & Ooty.
+              Experience authentic luxury hospitality {citiesSummary}.
             </p>
             <button className="btn gold" onClick={() => onNavigate('hotels')}>
               Explore Luxury Rooms
@@ -144,7 +170,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         <div className="stay-card">
           <div className="stay-top-row">
             <div className="stay-badge-group">
-              {getStatusBadge(reservation.status)}
+              {getStatusBadge(reservation.status, reservation.isExpired)}
               <span className="stay-res-code">{reservation.id}</span>
             </div>
             {isCheckedIn && reservation.roomNumber && (
@@ -330,7 +356,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         >
           <span className="tile-icon">🏨</span>
           <b>Explore Hotels</b>
-          <span className="tile-mute">Discover our properties in Mumbai, Goa & Ooty</span>
+          <span className="tile-mute">Discover our properties in {citiesSummary}</span>
         </div>
 
         <div

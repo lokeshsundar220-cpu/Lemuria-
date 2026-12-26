@@ -14,11 +14,22 @@ const managerRoutes = require('./managerRoutes');
 const notificationRoutes = require('./notificationRoutes');
 const { getDBStatus } = require('../config/db');
 
-// Health check endpoint (GET /api/health)
+// Liveness check endpoint (GET /api/health/live)
+router.get('/health/live', (req, res) => {
+  return res.status(200).json({
+    status: 'alive',
+    service: 'Lemuria Hotel Platform Backend',
+    timestamp: new Date().toISOString(),
+    uptimeSeconds: Math.floor(process.uptime())
+  });
+});
+
+// Readiness check endpoint (GET /api/health)
 router.get('/health', (req, res) => {
   const db = getDBStatus();
-  return res.status(200).json({
-    status: 'online',
+  const statusCode = db.connected ? 200 : 503;
+  return res.status(statusCode).json({
+    status: db.connected ? 'online' : 'degraded',
     service: 'Lemuria Hotel Platform Backend',
     timestamp: new Date().toISOString(),
     database: {
@@ -28,6 +39,17 @@ router.get('/health', (req, res) => {
     },
     uptimeSeconds: Math.floor(process.uptime())
   });
+});
+
+// Block database-dependent routes while MongoDB is unavailable
+router.use((req, res, next) => {
+  if (!getDBStatus().connected) {
+    return res.status(503).json({
+      success: false,
+      message: 'Service temporarily unavailable. Database is reconnecting.'
+    });
+  }
+  return next();
 });
 
 // Modular REST APIs

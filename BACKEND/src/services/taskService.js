@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const { Task, TaskOffer, Staff, Room, Notification, AuditLog, ServiceRequest } = require('../models');
+const { normalizeDepartment, getDepartmentVariants } = require('../utils/department');
 
 const findTaskDoc = async (taskId) => {
   if (!taskId) return null;
@@ -196,10 +197,7 @@ class TaskService {
       { status: 'TIMEOUT', respondedAt: new Date() }
     );
 
-    const deptMatch = (task.department === 'FOOD_AND_BEVERAGE' || task.department === 'fnb')
-      ? ['FNB', 'FOOD_AND_BEVERAGE', 'fnb', 'food_and_beverage']
-      : [task.department, (task.department || '').toLowerCase(), (task.department || '').toUpperCase()];
-    
+    const deptMatch = getDepartmentVariants(task.department);
     const targetHotelId = task.hotelId || task.hotel;
     console.log(`[TASK DISPATCH]\ntaskId: ${task._id}\nhotelId: ${targetHotelId}\ndepartment: ${task.department}`);
 
@@ -215,23 +213,27 @@ class TaskService {
       ...activeOfferStaffIds
     ];
 
-    // Diagnostic counts
+    // Diagnostic counts (properly combined with $and so hotel isolation is preserved)
     const onDutyCount = await Staff.countDocuments({
-      $or: [{ hotelId: targetHotelId }, { hotel: targetHotelId }, { hotelAccess: targetHotelId }],
-      department: { $in: deptMatch },
-      $or: [{ duty: { $in: ['ON', 'ON_DUTY'] } }, { dutyStatus: { $in: ['ON', 'ON_DUTY'] } }],
-      enabled: { $ne: false },
-      accountStatus: { $nin: ['DISABLED', 'SUSPENDED', 'DELETED'] }
+      $and: [
+        { $or: [{ hotelId: targetHotelId }, { hotel: targetHotelId }, { hotelAccess: targetHotelId }] },
+        { department: { $in: deptMatch } },
+        { $or: [{ duty: { $in: ['ON', 'ON_DUTY'] } }, { dutyStatus: { $in: ['ON', 'ON_DUTY'] } }] },
+        { enabled: { $ne: false } },
+        { accountStatus: { $nin: ['DISABLED', 'SUSPENDED', 'DELETED'] } }
+      ]
     });
 
     const availableCount = await Staff.countDocuments({
-      $or: [{ hotelId: targetHotelId }, { hotel: targetHotelId }, { hotelAccess: targetHotelId }],
-      department: { $in: deptMatch },
-      $or: [{ duty: { $in: ['ON', 'ON_DUTY'] } }, { dutyStatus: { $in: ['ON', 'ON_DUTY'] } }],
-      $or: [{ availability: { $in: ['AVAILABLE', 'available'] } }, { availabilityStatus: { $in: ['AVAILABLE', 'available'] } }],
-      $or: [{ currentTaskId: null }, { currentTaskId: { $exists: false } }],
-      enabled: { $ne: false },
-      accountStatus: { $nin: ['DISABLED', 'SUSPENDED', 'DELETED'] }
+      $and: [
+        { $or: [{ hotelId: targetHotelId }, { hotel: targetHotelId }, { hotelAccess: targetHotelId }] },
+        { department: { $in: deptMatch } },
+        { $or: [{ duty: { $in: ['ON', 'ON_DUTY'] } }, { dutyStatus: { $in: ['ON', 'ON_DUTY'] } }] },
+        { $or: [{ availability: { $in: ['AVAILABLE', 'available'] } }, { availabilityStatus: { $in: ['AVAILABLE', 'available'] } }] },
+        { $or: [{ currentTaskId: null }, { currentTaskId: { $exists: false } }] },
+        { enabled: { $ne: false } },
+        { accountStatus: { $nin: ['DISABLED', 'SUSPENDED', 'DELETED'] } }
+      ]
     });
 
     const eligibleStaff = await Staff.find({
@@ -289,9 +291,7 @@ class TaskService {
   async dispatchPendingTasksForHotelDepartment(hotelId, department) {
     if (!hotelId || !department) return [];
 
-    const deptMatch = (department.toUpperCase() === 'FOOD_AND_BEVERAGE' || department.toUpperCase() === 'FNB')
-      ? ['FNB', 'FOOD_AND_BEVERAGE', 'fnb', 'food_and_beverage']
-      : [department, department.toLowerCase(), department.toUpperCase()];
+    const deptMatch = getDepartmentVariants(normalizeDepartment(department) || department);
 
     // Find active task offer task IDs to avoid duplicate dispatch
     const activeOfferTaskIds = await TaskOffer.find({
@@ -924,6 +924,8 @@ class TaskService {
   initOfferExpiryScheduler() {
     if (this._expiryInterval) return;
     this._expiryInterval = setInterval(async () => {
+      if (mongoose.connection.readyState !== 1 || this._isCheckingExpiry) return;
+      this._isCheckingExpiry = true;
       try {
         const now = new Date();
         const expiredOffers = await TaskOffer.find({
@@ -943,6 +945,8 @@ class TaskService {
         }
       } catch (err) {
         console.warn('[TaskService] Expiry interval error:', err.message);
+      } finally {
+        this._isCheckingExpiry = false;
       }
     }, 5000);
     if (this._expiryInterval.unref) this._expiryInterval.unref();

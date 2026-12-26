@@ -8,10 +8,11 @@ const getRooms = async (req, res, next) => {
     const hotelId = req.staff?.hotelId?._id || req.staff?.hotelId || req.query.hotelId;
     const { status, type } = req.query;
 
-    const query = {};
-    if (hotelId) query.$or = [{ hotelId }, { hotel: hotelId }];
-    if (status) query.$or = [{ state: status }, { status }];
-    if (type) query.$or = [{ type }, { roomTypeId: type }];
+    const andConditions = [];
+    if (hotelId) andConditions.push({ $or: [{ hotelId }, { hotel: hotelId }] });
+    if (status) andConditions.push({ $or: [{ state: status }, { status }] });
+    if (type) andConditions.push({ $or: [{ type }, { roomTypeId: type }] });
+    const query = andConditions.length > 0 ? { $and: andConditions } : {};
 
     const rooms = await Room.find(query).sort({ floor: 1, roomNumber: 1 }).lean();
 
@@ -77,9 +78,10 @@ const getRoomsByHotel = async (req, res, next) => {
       if (h) targetHotelId = h._id;
     }
 
-    const query = { $or: [{ hotelId: targetHotelId }, { hotel: targetHotelId }] };
-    if (status) query.$or = [{ state: status }, { status }];
-    if (type) query.type = type;
+    const andConditions = [{ $or: [{ hotelId: targetHotelId }, { hotel: targetHotelId }] }];
+    if (status) andConditions.push({ $or: [{ state: status }, { status }] });
+    if (type) andConditions.push({ type });
+    const query = { $and: andConditions };
 
     const rooms = await Room.find(query).sort({ floor: 1, roomNumber: 1 }).lean();
 

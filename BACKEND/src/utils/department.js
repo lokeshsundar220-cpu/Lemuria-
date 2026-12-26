@@ -43,7 +43,18 @@ function getDepartmentVariants(dept) {
   return [dept, norm, norm.toUpperCase()];
 }
 
+function toCanonicalDepartmentCode(dept) {
+  const norm = normalizeDepartment(dept);
+  if (norm === 'fnb') return 'FNB';
+  if (norm === 'housekeeping') return 'HOUSEKEEPING';
+  if (norm === 'maintenance') return 'MAINTENANCE';
+  if (norm === 'reception') return 'RECEPTION';
+  if (norm === 'manager') return 'MANAGER';
+  return norm ? norm.toUpperCase() : '';
+}
+
 module.exports = {
   normalizeDepartment,
-  getDepartmentVariants
+  getDepartmentVariants,
+  toCanonicalDepartmentCode
 };

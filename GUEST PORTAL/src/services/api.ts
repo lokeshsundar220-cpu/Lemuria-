@@ -48,6 +48,7 @@ export interface Hotel {
   city: string;
   state?: string;
   country?: string;
+  timezone?: string;
   address?: string;
   phone?: string;
   email?: string;
@@ -101,6 +102,8 @@ export interface Reservation {
   _id?: string;
   reservationCode?: string;
   hotel: string;
+  hotelCode?: string;
+  hotelCity?: string;
   hotelId?: any;
   room: string;
   roomId?: any;
@@ -115,6 +118,8 @@ export interface Reservation {
   guestsCount?: number;
   total: number;
   status: string;
+  effectiveStatus?: string;
+  isExpired?: boolean;
   checkedInAt?: number | null;
   wifi?: { ssid: string; password: string } | null;
 }
@@ -162,17 +167,41 @@ export const getStoredToken = (): string | null => {
   }
 };
 
+export class ApiError extends Error {
+  status?: number;
+  data?: any;
+  isTimeout?: boolean;
+  isNetworkError?: boolean;
+
+  constructor(
+    message: string,
+    opts: { status?: number; data?: any; isTimeout?: boolean; isNetworkError?: boolean } = {}
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = opts.status;
+    this.data = opts.data;
+    this.isTimeout = opts.isTimeout;
+    this.isNetworkError = opts.isNetworkError;
+  }
+}
+
+export interface HealthStatus {
+  state: 'online' | 'degraded' | 'offline';
+  databaseConnected: boolean;
+  message?: string;
+}
+
 export const setStoredToken = (token: string | null, persist = true) => {
   try {
+    localStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(TOKEN_KEY);
     if (token) {
       if (persist) {
         localStorage.setItem(TOKEN_KEY, token);
       } else {
         sessionStorage.setItem(TOKEN_KEY, token);
       }
-    } else {
-      localStorage.removeItem(TOKEN_KEY);
-      sessionStorage.removeItem(TOKEN_KEY);
     }
   } catch {}
 };
@@ -188,6 +217,8 @@ export const getStoredUser = (): User | null => {
 
 export const setStoredUser = (user: User | null, persist = true) => {
   try {
+    localStorage.removeItem(USER_KEY);
+    sessionStorage.removeItem(USER_KEY);
     if (user) {
       const data = JSON.stringify(user);
       if (persist) {
@@ -195,9 +226,6 @@ export const setStoredUser = (user: User | null, persist = true) => {
       } else {
         sessionStorage.setItem(USER_KEY, data);
       }
-    } else {
-      localStorage.removeItem(USER_KEY);
-      sessionStorage.removeItem(USER_KEY);
     }
   } catch {}
 };
@@ -207,13 +235,46 @@ export const clearSession = () => {
   setStoredUser(null);
 };
 
-// Generic Fetch Wrapper
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 12000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new ApiError(
+        'The server took too long to respond. It may be waking up or temporarily unavailable — please retry.',
+        { isTimeout: true }
+      );
+    }
+    throw new ApiError(
+      'Unable to reach the Lemuria server. Please check your internet connection and try again.',
+      { isNetworkError: true }
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+// Generic Fetch Wrapper (never auto-replays POST/mutating requests)
 async function apiRequest<T = any>(
   endpoint: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  timeoutMs = 12000
 ): Promise<{ success: boolean; message?: string; data?: T }> {
   const url = `${API_BASE_URL}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
   const token = getStoredToken();
+  const isAuthEndpoint =
+    endpoint.includes('/auth/guest/login') ||
+    endpoint.includes('/auth/guest/otp') ||
+    endpoint.includes('/auth/guest/register');
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -226,29 +287,55 @@ async function apiRequest<T = any>(
   }
 
   try {
-    const response = await fetch(url, {
-      ...options,
-      headers
-    });
-
-    const json = await response.json().catch(() => ({}));
+    const response = await fetchWithTimeout(url, { ...options, headers }, timeoutMs);
+    const contentType = response.headers.get('content-type') || '';
+    const json = contentType.includes('application/json')
+      ? await response.json().catch(() => ({}))
+      : {};
 
     if (!response.ok) {
-      const errorMsg = json.message || json.error || `HTTP ${response.status}: Request failed`;
-      const error: any = new Error(errorMsg);
-      error.status = response.status;
-      error.data = json;
-      throw error;
+      const errorMsg =
+        json.message ||
+        json.error ||
+        (response.status === 503
+          ? 'The hotel service is temporarily unavailable. Please retry shortly.'
+          : response.status >= 500
+          ? 'The server encountered an error. Please try again.'
+          : `Request failed (HTTP ${response.status}).`);
+      throw new ApiError(errorMsg, { status: response.status, data: json });
     }
 
     return json;
   } catch (err: any) {
-    if (err.status === 401) {
-      if (!endpoint.includes('/auth/guest/login') && !endpoint.includes('/auth/guest/otp')) {
-        clearSession();
-      }
+    if (err instanceof ApiError && err.status === 401 && !isAuthEndpoint) {
+      clearSession();
     }
     throw err;
+  }
+}
+
+export async function checkBackendHealth(timeoutMs = 8000): Promise<HealthStatus> {
+  try {
+    const response = await fetchWithTimeout(`${API_BASE_URL}/health`, { method: 'GET' }, timeoutMs);
+    const contentType = response.headers.get('content-type') || '';
+    const json = contentType.includes('application/json')
+      ? await response.json().catch(() => ({}))
+      : {};
+    const dbConnected = Boolean(json?.database?.connected);
+    if (response.ok && dbConnected) {
+      return { state: 'online', databaseConnected: true };
+    }
+    return {
+      state: 'degraded',
+      databaseConnected: false,
+      message: 'Backend is reachable, but database is unavailable.'
+    };
+  } catch (err: any) {
+    return {
+      state: 'offline',
+      databaseConnected: false,
+      message: err?.message || 'Unable to reach backend server.'
+    };
   }
 }
 
@@ -315,24 +402,41 @@ export function normalizeRoom(raw: any, hotelSlug = 'grand'): Room {
 }
 
 export function normalizeReservation(raw: any): Reservation {
-  const hotelName = raw.hotelId?.name || (typeof raw.hotelId === 'string' ? raw.hotelId : (raw.hotel || 'Lemuria Hotel'));
-  const roomType = raw.roomId?.type || raw.roomNumber || raw.room || 'Deluxe Room';
+  const hotelObj = raw.hotelId && typeof raw.hotelId === 'object' ? raw.hotelId : null;
+  const hotelName = hotelObj?.name || raw.hotelName || (typeof raw.hotel === 'string' ? raw.hotel : '') || 'Hotel details unavailable';
+  const hotelCode = hotelObj?.hotelCode || hotelObj?.code || '';
+  const hotelCity = hotelObj?.city || '';
+  const roomType = raw.roomId?.type || raw.roomNumber || raw.room || 'Room details unavailable';
   const checkIn = raw.checkInDate ? new Date(raw.checkInDate).toISOString().slice(0, 10) : (raw.a || '');
   const checkOut = raw.checkOutDate ? new Date(raw.checkOutDate).toISOString().slice(0, 10) : (raw.b || '');
 
-  let wifi = null;
-  if (raw.status === 'CHECKED_IN') {
+  // Compute expiration defensively on client too if backend field is absent
+  let isExpired = Boolean(raw.isExpired);
+  if (raw.isExpired === undefined && ['BOOKED', 'CHECK_IN_PENDING'].includes(raw.status) && checkOut) {
+    const today = new Date();
+    const todayUtc = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
+    const outDate = new Date(checkOut);
+    if (!Number.isNaN(outDate.getTime())) {
+      const outUtc = Date.UTC(outDate.getUTCFullYear(), outDate.getUTCMonth(), outDate.getUTCDate());
+      isExpired = outUtc < todayUtc;
+    }
+  }
+
+  let wifi: { ssid: string; password: string } | null = null;
+  if (raw.status === 'CHECKED_IN' && hotelObj?.wifiSSID && hotelObj?.wifiPassword) {
     wifi = {
-      ssid: raw.hotelId?.wifiSSID || 'Lemuria-Guest-Ultra',
-      password: raw.hotelId?.wifiPassword || 'LemuriaGuest2026'
+      ssid: hotelObj.wifiSSID,
+      password: hotelObj.wifiPassword
     };
   }
 
   return {
-    id: raw.reservationCode || raw._id || raw.id || 'LEM-00000',
+    id: raw.reservationCode || raw._id || raw.id || '',
     _id: raw._id,
     reservationCode: raw.reservationCode,
     hotel: hotelName,
+    hotelCode,
+    hotelCity,
     hotelId: raw.hotelId,
     room: roomType,
     roomId: raw.roomId,
@@ -346,6 +450,8 @@ export function normalizeReservation(raw: any): Reservation {
     guests: raw.guestsCount || raw.guests || 1,
     total: raw.total || raw.subtotal || 0,
     status: raw.status || 'BOOKED',
+    effectiveStatus: raw.effectiveStatus || (isExpired ? 'EXPIRED' : raw.status || 'BOOKED'),
+    isExpired,
     checkedInAt: raw.checkedInAt ? new Date(raw.checkedInAt).getTime() : null,
     wifi
   };
@@ -385,15 +491,16 @@ export function normalizeNotification(raw: any): NotificationItem {
 export const api = {
   // Authentication
   auth: {
-    async login(email: string, password: string): Promise<{ token: string; user: User }> {
+    async login(email: string, password: string, rememberMe = true): Promise<{ token: string; user: User }> {
       const res = await apiRequest('/auth/guest/login', {
         method: 'POST',
         body: JSON.stringify({ email, password })
-      });
+      }, 15000);
       const data = res.data || (res as any);
-      if (data.token) {
-        setStoredToken(data.token);
+      if (!data.token) {
+        throw new ApiError('Authentication response did not include a session token.');
       }
+      setStoredToken(data.token, rememberMe);
       const user: User = {
         id: data.guest?.guestCode || data.guest?._id || data.user?.id || 'GST-0001',
         guestId: data.guest?.guestCode,
@@ -404,7 +511,7 @@ export const api = {
         mobile: data.guest?.mobile || data.guest?.phone || '',
         phone: data.guest?.mobile || data.guest?.phone || ''
       };
-      setStoredUser(user);
+      setStoredUser(user, rememberMe);
       return { token: data.token, user };
     },
 
@@ -455,56 +562,52 @@ export const api = {
       password?: string;
     }): Promise<{ token?: string; user?: User }> {
       if (data.password) {
-        try {
-          const res = await apiRequest('/auth/guest/register', {
-            method: 'POST',
-            body: JSON.stringify({
-              name: data.name,
-              email: data.email,
-              mobile: data.mobile,
-              password: data.password
-            })
-          });
-          const resData = res.data || (res as any);
-          if (resData.token) {
-            setStoredToken(resData.token);
-            const user: User = {
-              id: resData.guest?.guestCode || resData.guest?._id || 'GST-0001',
-              name: resData.guest?.name || data.name,
-              email: resData.guest?.email || data.email,
-              mobile: resData.guest?.mobile || data.mobile
-            };
-            setStoredUser(user);
-            return { token: resData.token, user };
-          }
-        } catch {}
+        const res = await apiRequest('/auth/guest/register', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: data.name,
+            email: data.email,
+            mobile: data.mobile,
+            password: data.password
+          })
+        }, 15000);
+        const resData = res.data || (res as any);
+        if (resData.token) {
+          setStoredToken(resData.token);
+          const user: User = {
+            id: resData.guest?.guestCode || resData.guest?._id || 'GST-0001',
+            name: resData.guest?.name || data.name,
+            email: resData.guest?.email || data.email,
+            mobile: resData.guest?.mobile || data.mobile
+          };
+          setStoredUser(user);
+          return { token: resData.token, user };
+        }
+        return {};
       }
       await api.auth.requestOtp(data.email);
       return {};
     },
 
     async getCurrentProfile(): Promise<{ user: User; guest: any } | null> {
-      try {
-        const res = await apiRequest('/auth/me');
-        const data = res.data || (res as any);
-        if (data.guest || data.user) {
-          const user: User = {
-            id: data.guest?.guestCode || data.guest?._id || data.user?._id || 'GST-0001',
-            guestId: data.guest?.guestCode,
-            guestCode: data.guest?.guestCode,
-            name: data.guest?.name || data.guest?.fullName || 'Guest',
-            fullName: data.guest?.name || data.guest?.fullName,
-            email: data.guest?.email || data.user?.email || '',
-            mobile: data.guest?.mobile || data.guest?.phone || '',
-            phone: data.guest?.mobile || data.guest?.phone || ''
-          };
-          setStoredUser(user);
-          return { user, guest: data.guest };
-        }
-        return null;
-      } catch {
-        return null;
+      const res = await apiRequest('/auth/me');
+      const data = res.data || (res as any);
+      if (data.guest || data.user) {
+        const user: User = {
+          id: data.guest?.guestCode || data.guest?._id || data.user?._id || 'GST-0001',
+          guestId: data.guest?.guestCode,
+          guestCode: data.guest?.guestCode,
+          name: data.guest?.name || data.guest?.fullName || 'Guest',
+          fullName: data.guest?.name || data.guest?.fullName,
+          email: data.guest?.email || data.user?.email || '',
+          mobile: data.guest?.mobile || data.guest?.phone || '',
+          phone: data.guest?.mobile || data.guest?.phone || ''
+        };
+        const persistedInLocal = Boolean(localStorage.getItem(TOKEN_KEY));
+        setStoredUser(user, persistedInLocal);
+        return { user, guest: data.guest };
       }
+      return null;
     },
 
     logout() {
@@ -665,10 +768,14 @@ export const api = {
         };
       }
 
+      const canonicalDept = department
+        .toUpperCase()
+        .replace(/&/g, 'AND')
+        .replace(/\s+/g, '_');
       const res = await apiRequest('/service-requests', {
         method: 'POST',
         body: JSON.stringify({
-          department: department.toUpperCase().replace(/\s+/g, '_'),
+          department: canonicalDept === 'FOOD_AND_BEVERAGE' ? 'FNB' : canonicalDept,
           serviceType: department,
           description,
           priority: priority.toUpperCase()

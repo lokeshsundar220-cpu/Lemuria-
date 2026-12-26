@@ -80,6 +80,7 @@ export const App: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [busyMsg, setBusyMsg] = useState('');
   const [loginErr, setLoginErr] = useState('');
+  const [dataError, setDataError] = useState<string | null>(null);
   const [managerBoardDept, setManagerBoardDept] = useState('housekeeping');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
@@ -117,63 +118,72 @@ export const App: React.FC = () => {
     }, 2600);
   }, []);
 
-  // Fetch all live backend data
+  // Fetch all live backend data with explicit error tracking (never masquerade failures as empty queues)
   const loadBackendData = useCallback(async () => {
-    try {
-      const [
-        fetchedTasks,
-        fetchedRooms,
-        fetchedArrivals,
-        fetchedFeedbacks,
-        fetchedRequests,
-        fetchedEmergencies,
-        fetchedNotes
-      ] = await Promise.all([
-        api.fetchTasks().catch(() => []),
-        api.fetchRooms().catch(() => []),
-        api.fetchArrivals().catch(() => []),
-        api.fetchFeedbacks().catch(() => []),
-        api.fetchServiceRequests().catch(() => []),
-        api.fetchActiveEmergencies().catch(() => []),
-        api.fetchNotifications().catch(() => [])
-      ]);
+    const labels = ['tasks', 'rooms', 'arrivals', 'feedbacks', 'requests', 'emergencies', 'notifications'];
+    const results = await Promise.allSettled([
+      api.fetchTasks(),
+      api.fetchRooms(),
+      api.fetchArrivals(),
+      api.fetchFeedbacks(),
+      api.fetchServiceRequests(),
+      api.fetchActiveEmergencies(),
+      api.fetchNotifications()
+    ]);
 
-      setTasks(fetchedTasks);
-      setRooms(fetchedRooms);
-      setArrivals(fetchedArrivals);
-      setFeedbacks(fetchedFeedbacks);
-      setRequests(fetchedRequests);
-      setEmergencies(fetchedEmergencies);
-      setNotes(fetchedNotes);
+    const failed: string[] = [];
+    const [tasksRes, roomsRes, arrivalsRes, feedbacksRes, reqsRes, emgRes, notesRes] = results;
 
-      // If user is manager, fetch full staff directory
-      if (api.getAuthToken()) {
-        try {
-          const staffList = await api.fetchAllStaff();
-          setStaff(staffList);
-        } catch {
-          // Ignore if not manager
-        }
+    if (tasksRes.status === 'fulfilled') setTasks(tasksRes.value);
+    else failed.push(labels[0]);
 
-        // Check for personal task offers & assigned tasks
-        try {
-          const myData = await api.fetchMyTasksAndOffers();
-          if (myData.pendingOffers && myData.pendingOffers.length > 0) {
-            setOffers(myData.pendingOffers);
-            beep();
-          } else {
-            setOffers([]);
-          }
-        } catch {
-          // Ignore
-        }
+    if (roomsRes.status === 'fulfilled') setRooms(roomsRes.value);
+    else failed.push(labels[1]);
+
+    if (arrivalsRes.status === 'fulfilled') setArrivals(arrivalsRes.value);
+    else failed.push(labels[2]);
+
+    if (feedbacksRes.status === 'fulfilled') setFeedbacks(feedbacksRes.value);
+    else failed.push(labels[3]);
+
+    if (reqsRes.status === 'fulfilled') setRequests(reqsRes.value);
+    else failed.push(labels[4]);
+
+    if (emgRes.status === 'fulfilled') setEmergencies(emgRes.value);
+    else failed.push(labels[5]);
+
+    if (notesRes.status === 'fulfilled') setNotes(notesRes.value);
+    else failed.push(labels[6]);
+
+    if (api.getAuthToken()) {
+      try {
+        const staffList = await api.fetchAllStaff();
+        setStaff(staffList);
+      } catch {
+        failed.push('staff');
       }
-    } catch (err: unknown) {
-      console.warn('Error loading backend data:', err);
+
+      try {
+        const myData = await api.fetchMyTasksAndOffers();
+        if (myData.pendingOffers && myData.pendingOffers.length > 0) {
+          setOffers(myData.pendingOffers);
+          beep();
+        } else {
+          setOffers([]);
+        }
+      } catch {
+        failed.push('task offers');
+      }
+    }
+
+    if (failed.length > 0) {
+      setDataError(`Some operational data could not be loaded (${failed.join(', ')}).`);
+    } else {
+      setDataError(null);
     }
   }, []);
 
-  // Check saved session on mount
+  // Check saved session on mount — preserve valid JWT during transient network outages
   useEffect(() => {
     const initSession = async () => {
       const token = api.getAuthToken();
@@ -189,10 +199,26 @@ export const App: React.FC = () => {
         setAuth(true);
         setLand(false);
         await loadBackendData();
-      } catch (err) {
-        console.warn('Session expired or invalid:', err);
-        api.clearAuthSession();
-        setAuth(false);
+      } catch (err: any) {
+        if (err?.status === 401 || err?.status === 403) {
+          console.warn('Session expired or unauthorized:', err);
+          api.clearAuthSession();
+          setAuth(false);
+        } else {
+          console.warn('Backend temporarily unreachable during session restore:', err);
+          const saved = api.getSavedStaffSession();
+          if (saved) {
+            setCurrentStaff(saved);
+            setSelectedDept(saved.department);
+            setManagerBoardDept(DISP.includes(saved.department) ? saved.department : 'housekeeping');
+            setAuth(true);
+            setLand(false);
+            setDataError(err?.message || 'Backend temporarily unavailable. Showing saved session — retry to sync.');
+          } else {
+            setLoginErr(err?.message || 'Backend temporarily unavailable. Please retry.');
+            setLand(false);
+          }
+        }
       } finally {
         setBusy(false);
         setBusyMsg('');
@@ -383,7 +409,8 @@ export const App: React.FC = () => {
     setLoginErr('');
   };
 
-  const handleLogin = async (sid: string, pw: string) => {
+  const handleLogin = async (sid: string, pw: string, rememberWorkspace = true) => {
+    if (busy) return;
     if (!sid.trim() || !pw) {
       setLoginErr('Please enter both your Staff ID / Email and password.');
       return;
@@ -391,8 +418,9 @@ export const App: React.FC = () => {
     setBusy(true);
     setBusyMsg('Authenticating with Lemuria Backend…');
     setLoginErr('');
+    setDataError(null);
     try {
-      const { staff: loggedInStaff } = await api.loginStaff(sid, pw, selectedDept);
+      const { staff: loggedInStaff } = await api.loginStaff(sid.trim(), pw, selectedDept, rememberWorkspace);
 
       setCurrentStaff(loggedInStaff);
       setSelectedDept(loggedInStaff.department);
@@ -403,9 +431,12 @@ export const App: React.FC = () => {
       setAuth(true);
       showToast(`Welcome, ${loggedInStaff.name} · ${DEPARTMENTS[loggedInStaff.department] || loggedInStaff.department}`);
 
-      await loadBackendData();
+      void loadBackendData();
     } catch (err: unknown) {
-      api.clearAuthSession();
+      const status = (err as { status?: number })?.status;
+      if (status === 401 || status === 403) {
+        api.clearAuthSession();
+      }
       setLoginErr((err as Error).message || 'Invalid staff credentials or account disabled.');
     } finally {
       setBusy(false);
@@ -972,7 +1003,9 @@ export const App: React.FC = () => {
   // Unread notes count
   const unreadNotesCount = notes.filter((n) => !n.read).length;
 
-  const hotelDisplayName = currentStaff?.hotelName || (currentStaff?.hotelCode ? `LEMURIA ${currentStaff.hotelCode}` : 'LEMURIA GRAND HOTEL');
+  const hotelDisplayName =
+    currentStaff?.hotelName ||
+    (currentStaff?.hotelCode ? `Hotel ${currentStaff.hotelCode}` : 'Hotel details unavailable');
 
   // Render view
   if (!auth) {
@@ -1031,6 +1064,26 @@ export const App: React.FC = () => {
         />
 
         <div className="wrap">
+          {dataError && (
+            <div
+              className="row bt"
+              style={{
+                background: 'rgba(239, 68, 68, 0.14)',
+                border: '1px solid rgba(239, 68, 68, 0.45)',
+                borderRadius: '10px',
+                padding: '10px 14px',
+                marginBottom: '14px',
+                fontSize: '13px',
+                color: '#fecaca'
+              }}
+            >
+              <span>⚠ {dataError}</span>
+              <button type="button" className="btn sm gd" onClick={() => void loadBackendData()}>
+                Retry Sync
+              </button>
+            </div>
+          )}
+
           {page === 'Dashboard' && (
             <DashboardPage
               staff={currentStaff}
@@ -1085,6 +1138,7 @@ export const App: React.FC = () => {
               tasks={tasks}
               deptMap={DEPARTMENTS}
               userDept={currentStaff.department}
+              hotelTimezone={currentStaff.hotelTimezone}
               onTaskClick={(id) => setActiveModal({ type: 'detail', id })}
               onDeleteTask={handleDeleteTask}
             />

@@ -1,59 +1,126 @@
 const mongoose = require('mongoose');
 
-let isConnected = false;
+let connectPromise = null;
+let listenersRegistered = false;
+let retryTimer = null;
+let retryAttempt = 0;
+
+const registerConnectionListeners = () => {
+  if (listenersRegistered) return;
+  listenersRegistered = true;
+
+  mongoose.connection.on('connected', () => {
+    retryAttempt = 0;
+    console.log('MongoDB: CONNECTED');
+    if (mongoose.connection.name) {
+      console.log(`Database: ${mongoose.connection.name}`);
+    }
+  });
+
+  mongoose.connection.on('reconnected', () => {
+    retryAttempt = 0;
+    console.log('MongoDB: RECONNECTED');
+  });
+
+  mongoose.connection.on('error', (err) => {
+    console.error(`[MongoDB Error] ${err.name || 'ConnectionError'}`);
+  });
+
+  mongoose.connection.on('disconnected', () => {
+    console.warn('[MongoDB Warning] Disconnected from database.');
+  });
+};
 
 const connectDB = async () => {
-  if (isConnected && mongoose.connection.readyState === 1) {
+  if (mongoose.connection.readyState === 1) {
     return mongoose.connection;
+  }
+
+  if (connectPromise) {
+    return connectPromise;
   }
 
   const uri = process.env.MONGODB_URI;
   const dbName = process.env.DB_NAME || 'lemuria_production';
 
-  if (!uri) {
+  if (!uri || !uri.trim()) {
     const err = new Error('MONGODB_URI environment variable is not defined.');
-    console.error(`MongoDB: FAILED (Missing MONGODB_URI)`);
+    console.error('MongoDB: FAILED (Missing MONGODB_URI)');
     throw err;
   }
 
-  try {
-    const conn = await mongoose.connect(uri, {
-      dbName: dbName,
+  registerConnectionListeners();
+
+  connectPromise = mongoose
+    .connect(uri, {
+      dbName,
       maxPoolSize: 20,
-      minPoolSize: 2,
+      minPoolSize: 1,
       serverSelectionTimeoutMS: 8000,
       socketTimeoutMS: 45000,
       connectTimeoutMS: 10000,
-      autoIndex: true
+      autoIndex: process.env.NODE_ENV !== 'production'
+    })
+    .then((conn) => {
+      retryAttempt = 0;
+      return conn.connection;
+    })
+    .catch((error) => {
+      console.error(`MongoDB: FAILED (${error.name || 'ConnectionError'})`);
+      throw error;
+    })
+    .finally(() => {
+      connectPromise = null;
     });
 
+  return connectPromise;
+};
 
-    isConnected = conn.connection.readyState === 1;
-    console.log(`MongoDB: CONNECTED`);
-    console.log(`Database: ${conn.connection.name || dbName}`);
+const cancelDBRetry = () => {
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+};
 
-    mongoose.connection.on('error', (err) => {
-      console.error(`[MongoDB Error] Connection lost or encountered error: ${err.message}`);
-    });
+const connectDBWithRetry = async ({
+  onConnected,
+  initialDelayMs = 2000,
+  maxDelayMs = 30000
+} = {}) => {
+  if (mongoose.connection.readyState === 1) {
+    if (typeof onConnected === 'function') onConnected();
+    return mongoose.connection;
+  }
 
-    mongoose.connection.on('disconnected', () => {
-      isConnected = false;
-      console.warn(`[MongoDB Warning] Disconnected from database.`);
-    });
+  if (retryTimer) {
+    return null;
+  }
 
-    return conn.connection;
-  } catch (error) {
-    console.error(`MongoDB: FAILED`);
-    console.error(`[MongoDB Connection Error] ${error.message}`);
-    throw error;
+  try {
+    const conn = await connectDB();
+    if (typeof onConnected === 'function') onConnected();
+    return conn;
+  } catch {
+    const delay = Math.min(maxDelayMs, initialDelayMs * Math.pow(2, retryAttempt));
+    retryAttempt += 1;
+    console.warn(`[MongoDB Retry] Attempt ${retryAttempt} failed. Retrying in ${delay}ms.`);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      connectDBWithRetry({ onConnected, initialDelayMs, maxDelayMs });
+    }, delay);
+    if (retryTimer.unref) {
+      retryTimer.unref();
+    }
+    return null;
   }
 };
 
 const disconnectDB = async () => {
+  cancelDBRetry();
   if (mongoose.connection.readyState !== 0) {
     await mongoose.disconnect();
-    isConnected = false;
-    console.log(`[MongoDB] Connection gracefully closed.`);
+    console.log('[MongoDB] Connection gracefully closed.');
   }
 };
 
@@ -67,5 +134,5 @@ const getDBStatus = () => {
   };
 };
 
-module.exports = { connectDB, disconnectDB, getDBStatus };
+module.exports = { connectDB, connectDBWithRetry, cancelDBRetry, disconnectDB, getDBStatus };
 

@@ -53,6 +53,8 @@ export interface StaffMember {
   hotelId: string;
   hotelCode?: string;
   hotelName?: string;
+  hotelCity?: string;
+  hotelTimezone?: string;
   enabled: string;
   accountStatus?: string;
   duty: string;
@@ -210,6 +212,104 @@ export interface AttendanceItem {
 let inMemoryToken: string | null = null;
 let inMemoryStaff: StaffMember | null = null;
 
+export class ApiError extends Error {
+  status?: number;
+  isTimeout?: boolean;
+  isNetworkError?: boolean;
+
+  constructor(
+    message: string,
+    opts: { status?: number; isTimeout?: boolean; isNetworkError?: boolean } = {}
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = opts.status;
+    this.isTimeout = opts.isTimeout;
+    this.isNetworkError = opts.isNetworkError;
+  }
+}
+
+export interface HealthStatus {
+  state: 'online' | 'degraded' | 'offline';
+  databaseConnected: boolean;
+  message?: string;
+}
+
+function extractHotelIdentity(staffData: any) {
+  const hotelObj =
+    (staffData?.hotel && typeof staffData.hotel === 'object' && staffData.hotel._id
+      ? staffData.hotel
+      : null) ||
+    (staffData?.hotelId && typeof staffData.hotelId === 'object' && staffData.hotelId._id
+      ? staffData.hotelId
+      : null);
+
+  return {
+    hotelId:
+      (hotelObj?._id ? String(hotelObj._id) : '') ||
+      (typeof staffData?.hotelId === 'string' ? staffData.hotelId : '') ||
+      (typeof staffData?.hotel === 'string' ? staffData.hotel : '') ||
+      '',
+    hotelCode: staffData?.hotelCode || hotelObj?.hotelCode || '',
+    hotelName: staffData?.hotelName || hotelObj?.name || '',
+    hotelCity: staffData?.hotelCity || hotelObj?.city || '',
+    hotelTimezone: hotelObj?.timezone || 'Asia/Kolkata'
+  };
+}
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 12000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new ApiError(
+        'The server took too long to respond. It may be waking up or temporarily unavailable — please retry.',
+        { isTimeout: true }
+      );
+    }
+    throw new ApiError(
+      'Unable to reach the Lemuria server. Please check your internet connection and try again.',
+      { isNetworkError: true }
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export async function checkBackendHealth(timeoutMs = 8000): Promise<HealthStatus> {
+  try {
+    const response = await fetchWithTimeout(`${API_BASE_URL}/health`, { method: 'GET' }, timeoutMs);
+    const contentType = response.headers.get('content-type') || '';
+    const json = contentType.includes('application/json')
+      ? await response.json().catch(() => ({}))
+      : {};
+    const dbConnected = Boolean(json?.database?.connected);
+    if (response.ok && dbConnected) {
+      return { state: 'online', databaseConnected: true };
+    }
+    return {
+      state: 'degraded',
+      databaseConnected: false,
+      message: 'Backend is reachable, but database is unavailable.'
+    };
+  } catch (err: any) {
+    return {
+      state: 'offline',
+      databaseConnected: false,
+      message: err?.message || 'Unable to reach backend server.'
+    };
+  }
+}
+
 // Token management with Multi-Storage & In-Memory fallback
 export const getAuthToken = (): string | null => {
   if (inMemoryToken) return inMemoryToken;
@@ -234,19 +334,18 @@ export const getAuthToken = (): string | null => {
   return null;
 };
 
-export const setAuthSession = (token: string, staff: StaffMember): void => {
+export const setAuthSession = (token: string, staff: StaffMember, persist = true): void => {
   const cleanToken = (token || '').trim();
   inMemoryToken = cleanToken;
   inMemoryStaff = staff;
   try {
-    localStorage.setItem('lemuria_staff_token', cleanToken);
-    localStorage.setItem('lemuria_staff_user', JSON.stringify(staff));
-  } catch {
-    // Ignore storage quota/restrictions
-  }
-  try {
-    sessionStorage.setItem('lemuria_staff_token', cleanToken);
-    sessionStorage.setItem('lemuria_staff_user', JSON.stringify(staff));
+    localStorage.removeItem('lemuria_staff_token');
+    localStorage.removeItem('lemuria_staff_user');
+    sessionStorage.removeItem('lemuria_staff_token');
+    sessionStorage.removeItem('lemuria_staff_user');
+    const store = persist ? localStorage : sessionStorage;
+    store.setItem('lemuria_staff_token', cleanToken);
+    store.setItem('lemuria_staff_user', JSON.stringify(staff));
   } catch {
     // Ignore storage quota/restrictions
   }
@@ -258,12 +357,9 @@ export const updateSavedStaffSession = (staffUpdates: Partial<StaffMember>): voi
   const updated = { ...current, ...staffUpdates };
   inMemoryStaff = updated;
   try {
-    localStorage.setItem('lemuria_staff_user', JSON.stringify(updated));
-  } catch {
-    // Ignore
-  }
-  try {
-    sessionStorage.setItem('lemuria_staff_user', JSON.stringify(updated));
+    const hasLocal = Boolean(localStorage.getItem('lemuria_staff_token'));
+    const store = hasLocal ? localStorage : sessionStorage;
+    store.setItem('lemuria_staff_user', JSON.stringify(updated));
   } catch {
     // Ignore
   }
@@ -298,10 +394,11 @@ export const clearAuthSession = (): void => {
   }
 };
 
-// Generic HTTP request helper
+// Generic HTTP request helper (bounded timeout, never auto-replays POST)
 async function request<T>(
   endpoint: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  timeoutMs = 12000
 ): Promise<T> {
   const isAuthEndpoint = endpoint.startsWith('/auth/') || endpoint.includes('/auth/');
   const token = getAuthToken();
@@ -316,13 +413,12 @@ async function request<T>(
         })
       );
     }
-    const err = new Error('Authentication token required') as Error & { status?: number };
-    err.status = 401;
-    throw err;
+    throw new ApiError('Authentication token required', { status: 401 });
   }
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    Accept: 'application/json',
     ...(options.headers as Record<string, string>)
   };
 
@@ -332,12 +428,14 @@ async function request<T>(
 
   const url = `${API_BASE_URL}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`;
 
-  const response = await fetch(url, {
-    ...options,
-    headers
-  });
+  const response = await fetchWithTimeout(url, { ...options, headers }, timeoutMs);
+  const contentType = response.headers.get('content-type') || '';
+  const data = contentType.includes('application/json')
+    ? await response.json().catch(() => ({}))
+    : {};
 
-  if (response.status === 401) {
+  // Only treat 401 as expired session on non-auth endpoints (wrong login password is NOT an expired session)
+  if (response.status === 401 && !isAuthEndpoint) {
     clearAuthSession();
     if (typeof window !== 'undefined') {
       window.dispatchEvent(
@@ -348,13 +446,16 @@ async function request<T>(
     }
   }
 
-  const data = await response.json().catch(() => ({}));
-
   if (!response.ok) {
-    const message = data.message || data.error || `Request failed with status ${response.status}`;
-    const err = new Error(message) as Error & { status?: number };
-    err.status = response.status;
-    throw err;
+    const message =
+      data.message ||
+      data.error ||
+      (response.status === 503
+        ? 'The hotel service is temporarily unavailable. Please retry shortly.'
+        : response.status >= 500
+        ? 'The server encountered an error. Please try again.'
+        : `Request failed (HTTP ${response.status}).`);
+    throw new ApiError(message, { status: response.status });
   }
 
   return data.data !== undefined ? data.data : data;
@@ -367,18 +468,24 @@ async function request<T>(
 export async function loginStaff(
   emailOrCode: string,
   password: string,
-  department: string
+  department: string,
+  rememberWorkspace = true
 ): Promise<{ token: string; staff: StaffMember }> {
   const data = await request<{
     token: string;
     staff: any;
     user: any;
-  }>('/auth/staff/login', {
-    method: 'POST',
-    body: JSON.stringify({ emailOrCode, password, department })
-  });
+  }>(
+    '/auth/staff/login',
+    {
+      method: 'POST',
+      body: JSON.stringify({ emailOrCode, password, department })
+    },
+    15000
+  );
 
   const staffData = data.staff || data.user;
+  const hotel = extractHotelIdentity(staffData);
   const staff: StaffMember = {
     id: staffData.staffCode || staffData.staffId || staffData.id || staffData._id,
     _id: staffData._id || staffData.id,
@@ -389,9 +496,11 @@ export async function loginStaff(
     email: staffData.email,
     department: (staffData.department || 'housekeeping').toLowerCase(),
     role: staffData.role,
-    hotelId: staffData.hotelId?._id || staffData.hotelId || staffData.hotel || '',
-    hotelCode: staffData.hotelCode || staffData.hotelId?.hotelCode || 'GRD',
-    hotelName: staffData.hotelId?.name || 'LEMURIA GRAND HOTEL',
+    hotelId: hotel.hotelId,
+    hotelCode: hotel.hotelCode,
+    hotelName: hotel.hotelName,
+    hotelCity: hotel.hotelCity,
+    hotelTimezone: hotel.hotelTimezone,
     enabled: staffData.enabled === false || staffData.accountStatus === 'DISABLED' ? 'DISABLED' : (staffData.accountStatus || 'ENABLED'),
     duty: (staffData.duty === 'ON' || staffData.duty === 'ON_DUTY' || staffData.dutyStatus === 'ON_DUTY') ? 'ON' : 'OFF',
     availability: staffData.availability || 'AVAILABLE',
@@ -399,12 +508,13 @@ export async function loginStaff(
     shiftStartTime: staffData.shiftStartTime || staffData.dutyStartedAt
   };
 
-  setAuthSession(data.token, staff);
+  setAuthSession(data.token, staff, rememberWorkspace);
   return { token: data.token, staff };
 }
 
 export async function fetchMyProfile(): Promise<StaffMember> {
   const staffData = await request<any>('/staff/me');
+  const hotel = extractHotelIdentity(staffData);
   const staff: StaffMember = {
     id: staffData.staffCode || staffData.staffId || staffData._id,
     _id: staffData._id,
@@ -415,9 +525,11 @@ export async function fetchMyProfile(): Promise<StaffMember> {
     email: staffData.email,
     department: (staffData.department || 'housekeeping').toLowerCase(),
     role: staffData.role,
-    hotelId: staffData.hotelId?._id || staffData.hotelId || '',
-    hotelCode: staffData.hotelCode || staffData.hotelId?.hotelCode || 'GRD',
-    hotelName: staffData.hotelId?.name || 'LEMURIA GRAND HOTEL',
+    hotelId: hotel.hotelId,
+    hotelCode: hotel.hotelCode,
+    hotelName: hotel.hotelName,
+    hotelCity: hotel.hotelCity,
+    hotelTimezone: hotel.hotelTimezone,
     enabled: staffData.enabled === false || staffData.accountStatus === 'DISABLED' ? 'DISABLED' : (staffData.accountStatus || 'ENABLED'),
     duty: (staffData.duty === 'ON' || staffData.duty === 'ON_DUTY' || staffData.dutyStatus === 'ON_DUTY') ? 'ON' : 'OFF',
     availability: staffData.availability || 'AVAILABLE',
@@ -439,13 +551,24 @@ export async function startDuty(): Promise<StaffMember> {
   if (!token) {
     throw new Error('Authentication token required. Please log in again.');
   }
+  const previous = getSavedStaffSession();
   const staffData = await request<any>('/staff/duty/start', { method: 'POST' });
+  const hotel = extractHotelIdentity(staffData);
   const updatedMember: StaffMember = {
     id: staffData.staffCode || staffData.staffId || staffData._id,
-    name: staffData.name || staffData.fullName,
-    email: staffData.email,
-    department: (staffData.department || 'housekeeping').toLowerCase(),
-    hotelId: staffData.hotelId?._id || staffData.hotelId,
+    _id: staffData._id || previous?._id,
+    staffCode: staffData.staffCode || staffData.staffId || previous?.staffCode,
+    staffId: staffData.staffCode || staffData.staffId || previous?.staffId,
+    name: staffData.name || staffData.fullName || previous?.name || '',
+    fullName: staffData.fullName || staffData.name || previous?.fullName,
+    email: staffData.email || previous?.email || '',
+    department: (staffData.department || previous?.department || 'housekeeping').toLowerCase(),
+    role: staffData.role || previous?.role,
+    hotelId: hotel.hotelId || previous?.hotelId || '',
+    hotelCode: hotel.hotelCode || previous?.hotelCode || '',
+    hotelName: hotel.hotelName || previous?.hotelName || '',
+    hotelCity: hotel.hotelCity || previous?.hotelCity || '',
+    hotelTimezone: hotel.hotelTimezone || previous?.hotelTimezone || 'Asia/Kolkata',
     enabled: 'ENABLED',
     duty: 'ON',
     availability: 'AVAILABLE',
@@ -463,13 +586,24 @@ export async function endDuty(): Promise<StaffMember> {
   if (!token) {
     throw new Error('Authentication token required. Please log in again.');
   }
+  const previous = getSavedStaffSession();
   const staffData = await request<any>('/staff/duty/end', { method: 'POST' });
+  const hotel = extractHotelIdentity(staffData);
   const updatedMember: StaffMember = {
     id: staffData.staffCode || staffData.staffId || staffData._id,
-    name: staffData.name || staffData.fullName,
-    email: staffData.email,
-    department: (staffData.department || 'housekeeping').toLowerCase(),
-    hotelId: staffData.hotelId?._id || staffData.hotelId,
+    _id: staffData._id || previous?._id,
+    staffCode: staffData.staffCode || staffData.staffId || previous?.staffCode,
+    staffId: staffData.staffCode || staffData.staffId || previous?.staffId,
+    name: staffData.name || staffData.fullName || previous?.name || '',
+    fullName: staffData.fullName || staffData.name || previous?.fullName,
+    email: staffData.email || previous?.email || '',
+    department: (staffData.department || previous?.department || 'housekeeping').toLowerCase(),
+    role: staffData.role || previous?.role,
+    hotelId: hotel.hotelId || previous?.hotelId || '',
+    hotelCode: hotel.hotelCode || previous?.hotelCode || '',
+    hotelName: hotel.hotelName || previous?.hotelName || '',
+    hotelCity: hotel.hotelCity || previous?.hotelCity || '',
+    hotelTimezone: hotel.hotelTimezone || previous?.hotelTimezone || 'Asia/Kolkata',
     enabled: 'ENABLED',
     duty: 'OFF',
     availability: 'AVAILABLE',
@@ -810,7 +944,7 @@ export async function fetchHotelStaff(): Promise<StaffMember[]> {
     department: (s.department || 'housekeeping').toLowerCase(),
     role: s.role,
     hotelId: s.hotelId?._id || s.hotelId || '',
-    hotelCode: s.hotelCode || 'GRD',
+    hotelCode: s.hotelCode || s.hotelId?.hotelCode || '',
     enabled: s.enabled === false || s.accountStatus === 'DISABLED' ? 'DISABLED' : (s.accountStatus || 'ENABLED'),
     duty: (s.duty === 'ON' || s.duty === 'ON_DUTY' || s.dutyStatus === 'ON_DUTY') ? 'ON' : 'OFF',
     availability: s.availability || 'AVAILABLE',
@@ -843,7 +977,7 @@ export async function fetchAllStaff(): Promise<StaffMember[]> {
       department: (s.department || 'housekeeping').toLowerCase(),
       role: s.role,
       hotelId: s.hotelId?._id || s.hotelId || '',
-      hotelCode: s.hotelCode || 'GRD',
+      hotelCode: s.hotelCode || s.hotelId?.hotelCode || '',
       enabled: s.enabled === false || s.accountStatus === 'DISABLED' ? 'DISABLED' : (s.accountStatus || 'ENABLED'),
       duty: (s.duty === 'ON' || s.duty === 'ON_DUTY' || s.dutyStatus === 'ON_DUTY') ? 'ON' : 'OFF',
       availability: s.availability || 'AVAILABLE',
